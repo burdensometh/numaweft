@@ -1,0 +1,14 @@
+{
+  "version": 2,
+  "epoch": 1,
+  "nodes": [
+    {"id": 0, "cpus": [0, 1], "tier": "dram", "online": true, "base_capacity": 65536, "huge_capacity": 8388608, "base_page_size": 4096, "huge_page_size": 2097152},
+    {"id": 1, "cpus": [2, 3], "tier": "dram", "online": true, "base_capacity": 65536, "huge_capacity": 8388608, "base_page_size": 4096, "huge_page_size": 2097152},
+    {"id": 2, "cpus": [4, 5], "tier": "pmem", "online": true, "base_capacity": 262144, "huge_capacity": 16777216, "base_page_size": 4096, "huge_page_size": 2097152}
+  ],
+  "distances": [
+    {"from":0,"to":0,"value":10},{"from":0,"to":1,"value":20},{"from":0,"to":2,"value":35},
+    {"from":1,"to":0,"value":21},{"from":1,"to":1,"value":10},{"from":1,"to":2,"value":30},
+    {"from":2,"to":0,"value":36},{"from":2,"to":1,"value":31},{"from":2,"to":2,"value":10}
+  ]
+}
