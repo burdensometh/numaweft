@@ -7,6 +7,7 @@ import (
 	"os"
 	"sort"
 	"sync"
+	"time"
 
 	"numaweft/ledger"
 	"numaweft/migration"
@@ -62,6 +63,24 @@ func (s *Service) RegisterProcess(p ledger.Process) error {
 }
 func (s *Service) Allocate(r placement.Request) (placement.Receipt, error) {
 	return s.placer.Allocate(r)
+}
+func (s *Service) Quote(r placement.QuoteRequest) (placement.QuoteReceipt, error) {
+	return s.placer.Quote(r)
+}
+func (s *Service) FulfillQuote(r placement.FulfillRequest) (placement.FulfillReceipt, error) {
+	return s.placer.FulfillQuote(r)
+}
+func (s *Service) ReleaseQuote(id string) (ledger.Quote, error) {
+	return s.ledger.ReleaseQuote(id)
+}
+func (s *Service) AdvanceClock(seconds int64) {
+	if seconds < 0 {
+		seconds = 0
+	}
+	s.ledger.AdvanceClock(time.Duration(seconds) * time.Second)
+}
+func (s *Service) Audit() ledger.Audit {
+	return s.ledger.Audit(s.Topology())
 }
 func (s *Service) PlanMigration(r migration.PlanRequest) (migration.PlanReceipt, error) {
 	return s.migrator.Plan(r)
@@ -134,24 +153,28 @@ func Reopen(path string) (*Service, error) {
 }
 
 type Request struct {
-	ID             string                 `json:"id"`
-	Op             string                 `json:"op"`
-	Topology       json.RawMessage        `json:"topology,omitempty"`
-	Process        *ledger.Process        `json:"process,omitempty"`
-	Allocation     *placement.Request     `json:"allocation,omitempty"`
-	Plan           *migration.PlanRequest `json:"plan,omitempty"`
-	Run            *migration.RunRequest  `json:"run,omitempty"`
-	ProcessID      string                 `json:"process_id,omitempty"`
-	AllowedNodes   []int                  `json:"allowed_nodes,omitempty"`
-	BatchID        string                 `json:"batch_id,omitempty"`
-	Page           *ledger.PageID         `json:"page,omitempty"`
-	Pinned         *bool                  `json:"pinned,omitempty"`
-	Hotness        *uint64                `json:"hotness,omitempty"`
-	Node           int                    `json:"node,omitempty"`
-	Online         *bool                  `json:"online,omitempty"`
-	FailureOrdinal int                    `json:"failure_ordinal,omitempty"`
-	FailureMessage string                 `json:"failure_message,omitempty"`
-	Path           string                 `json:"path,omitempty"`
+	ID             string                    `json:"id"`
+	Op             string                    `json:"op"`
+	Topology       json.RawMessage           `json:"topology,omitempty"`
+	Process        *ledger.Process           `json:"process,omitempty"`
+	Allocation     *placement.Request        `json:"allocation,omitempty"`
+	Quote          *placement.QuoteRequest   `json:"quote,omitempty"`
+	Fulfill        *placement.FulfillRequest `json:"fulfill,omitempty"`
+	Plan           *migration.PlanRequest    `json:"plan,omitempty"`
+	Run            *migration.RunRequest     `json:"run,omitempty"`
+	ProcessID      string                    `json:"process_id,omitempty"`
+	AllowedNodes   []int                     `json:"allowed_nodes,omitempty"`
+	BatchID        string                    `json:"batch_id,omitempty"`
+	QuoteID        string                    `json:"quote_id,omitempty"`
+	Page           *ledger.PageID            `json:"page,omitempty"`
+	Pinned         *bool                     `json:"pinned,omitempty"`
+	Hotness        *uint64                   `json:"hotness,omitempty"`
+	Node           int                       `json:"node,omitempty"`
+	Online         *bool                     `json:"online,omitempty"`
+	FailureOrdinal int                       `json:"failure_ordinal,omitempty"`
+	FailureMessage string                    `json:"failure_message,omitempty"`
+	AdvanceSeconds int64                     `json:"advance_seconds,omitempty"`
+	Path           string                    `json:"path,omitempty"`
 }
 type Response struct {
 	ID     string `json:"id,omitempty"`
@@ -223,6 +246,26 @@ func (r *Router) handle(q Request) (any, error) {
 			return nil, errors.New("allocation is required")
 		}
 		return s.Allocate(*q.Allocation)
+	case "quote":
+		if q.Quote == nil {
+			return nil, errors.New("quote is required")
+		}
+		return s.Quote(*q.Quote)
+	case "fulfill_quote":
+		if q.Fulfill == nil {
+			return nil, errors.New("fulfill is required")
+		}
+		return s.FulfillQuote(*q.Fulfill)
+	case "release_quote":
+		if q.QuoteID == "" {
+			return nil, errors.New("quote_id is required")
+		}
+		return s.ReleaseQuote(q.QuoteID)
+	case "advance_time":
+		s.AdvanceClock(q.AdvanceSeconds)
+		return map[string]any{"advanced_seconds": q.AdvanceSeconds, "now": s.ledger.Now().UTC()}, nil
+	case "audit":
+		return s.Audit(), nil
 	case "set_hotness":
 		if q.Page == nil || q.Hotness == nil {
 			return nil, errors.New("page and hotness are required")
@@ -281,5 +324,15 @@ func inspect(s *Service, processID string) any {
 	observed := s.backend.Observe(processID)
 	sort.Slice(pages, func(i, j int) bool { return pages[i].ID.String() < pages[j].ID.String() })
 	p, _ := s.ledger.Process(processID)
-	return map[string]any{"process": p, "pages": pages, "residency": observed, "topology_epoch": s.Topology().Epoch, "ledger_generation": s.ledger.Generation}
+	quotes := s.ledger.AllQuotes()
+	if processID != "" {
+		filtered := make([]ledger.Quote, 0, len(quotes))
+		for _, q := range quotes {
+			if q.ProcessID == processID {
+				filtered = append(filtered, q)
+			}
+		}
+		quotes = filtered
+	}
+	return map[string]any{"process": p, "pages": pages, "quotes": quotes, "residency": observed, "topology_epoch": s.Topology().Epoch, "ledger_generation": s.ledger.Generation}
 }

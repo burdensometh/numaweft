@@ -52,12 +52,12 @@ func TestHugePageAlignment(t *testing.T) {
 		t.Fatal("expected alignment error")
 	}
 }
-func TestCapacityIncludesReservations(t *testing.T) {
+func TestCapacityIncludesQuotes(t *testing.T) {
 	top := testkit.Topology()
 	l := ledger.New()
 	b := sizedBackend{}
 	_ = l.RegisterProcess(ledger.Process{ID: "p", AllowedNodes: []int{0}})
-	_, err := l.Reserve(ledger.Reservation{ID: "held", ProcessID: "p", Node: 0, Kind: topology.Base, Bytes: top.Nodes[0].Capacity[topology.Base]}, top.Nodes[0].Capacity[topology.Base])
+	_, err := l.CreateQuote(ledger.Quote{ID: "held", ProcessID: "p", Node: 0, Kind: topology.Base, Bytes: top.Nodes[0].Capacity[topology.Base]}, top.Nodes[0].Capacity[topology.Base])
 	if err != nil {
 		t.Fatal(err)
 	}

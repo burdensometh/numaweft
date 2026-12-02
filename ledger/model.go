@@ -76,14 +76,50 @@ type Page struct {
 	UpdatedAt time.Time         `json:"updated_at"`
 }
 
-type Reservation struct {
-	ID        string            `json:"id"`
-	ProcessID string            `json:"process_id"`
-	Node      int               `json:"node"`
-	Kind      topology.PageKind `json:"kind"`
-	Bytes     uint64            `json:"bytes"`
-	ExpiresAt time.Time         `json:"expires_at"`
-	Purpose   string            `json:"purpose"`
+// QuoteState tracks the lifecycle of a capacity quote.
+// Only QuoteOffered quotes hold capacity against their node/page-kind.
+type QuoteState string
+
+const (
+	QuoteOffered   QuoteState = "offered"
+	QuoteFulfilled QuoteState = "fulfilled"
+	QuoteExpired   QuoteState = "expired"
+	QuoteReleased  QuoteState = "released"
+)
+
+// Quote is a time-bounded capacity offer for one node and page kind.
+// An offered quote reserves Bytes so no other allocation can borrow them.
+// A quote can be fulfilled at most once; after its deadline the capacity is
+// reusable but the quote can never be fulfilled or re-created under its id.
+type Quote struct {
+	ID           string            `json:"id"`
+	ProcessID    string            `json:"process_id"`
+	Node         int               `json:"node"`
+	Kind         topology.PageKind `json:"kind"`
+	Bytes        uint64            `json:"bytes"`
+	ExpiresAt    time.Time         `json:"expires_at"`
+	Purpose      string            `json:"purpose"`
+	State        QuoteState        `json:"state"`
+	FulfilledAt  time.Time         `json:"fulfilled_at,omitempty"`
+	ReleasedAt   time.Time         `json:"released_at,omitempty"`
+	UpdatedAt    time.Time         `json:"updated_at"`
+	CreatedAt    time.Time         `json:"created_at"`
+	MappingID    string            `json:"mapping_id,omitempty"`
+	FulfillBytes uint64            `json:"fulfill_bytes,omitempty"`
+}
+
+// HoldsCapacity reports whether the quote still pins node capacity.
+func (q Quote) HoldsCapacity(now time.Time) bool {
+	return q.State == QuoteOffered && q.ExpiresAt.After(now)
+}
+
+// EffectiveState folds deadline-based expiry into the stored state without
+// mutating the quote, so read paths can classify an offered-but-stale quote.
+func (q Quote) EffectiveState(now time.Time) QuoteState {
+	if q.State == QuoteOffered && !q.ExpiresAt.After(now) {
+		return QuoteExpired
+	}
+	return q.State
 }
 
 type BatchState string
