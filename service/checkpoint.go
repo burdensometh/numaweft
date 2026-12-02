@@ -106,7 +106,51 @@ func loadCheckpoint(path string) (topology.Topology, *ledger.Store, *residency.S
 	if err = backend.Restore(c.Residency); err != nil {
 		return topology.Topology{}, nil, nil, err
 	}
+	if err = validateRestoredState(l, backend); err != nil {
+		return topology.Topology{}, nil, nil, err
+	}
 	return c.Topology, l, backend, nil
+}
+
+// validateRestoredState proves the restored backend cannot resurrect a page
+// the ledger no longer knows, and that every live page still has backend
+// residency at the expected node and generation.
+func validateRestoredState(l *ledger.Store, b *residency.Synthetic) error {
+	live := map[string]ledger.Page{}
+	for _, p := range l.AllPages() {
+		live[p.ID.String()] = p
+	}
+	observed := b.Observe("")
+	seen := map[string]bool{}
+	for _, o := range observed {
+		key := o.Page.String()
+		if seen[key] {
+			return fmt.Errorf("restored backend contains duplicate page %s", key)
+		}
+		seen[key] = true
+		p, ok := live[key]
+		if !ok {
+			if watermark := l.SlotGenerationAt(o.Page.Slot()); watermark > 0 {
+				return fmt.Errorf("stale residency for %s: slot was released, watermark generation %d", key, watermark)
+			}
+			return fmt.Errorf("restored backend page %s has no ledger owner", key)
+		}
+		if o.Page.Generation != p.ID.Generation {
+			return fmt.Errorf("restored generation mismatch for %s: backend=%d ledger=%d", key, o.Page.Generation, p.ID.Generation)
+		}
+		if o.Node != p.Node {
+			return fmt.Errorf("restored node mismatch for %s: backend=%d ledger=%d", key, o.Node, p.Node)
+		}
+		if o.Kind != p.Kind || o.Bytes != p.Bytes {
+			return fmt.Errorf("restored shape mismatch for %s", key)
+		}
+	}
+	for key := range live {
+		if !seen[key] {
+			return fmt.Errorf("restored ledger page %s is missing backend residency", key)
+		}
+	}
+	return nil
 }
 
 func canonicalCheckpoint(body checkpointBody) ([]byte, error) {

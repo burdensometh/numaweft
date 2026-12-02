@@ -13,19 +13,20 @@ import (
 var ErrConflict = errors.New("ledger generation conflict")
 
 type Store struct {
-	mu           sync.RWMutex
-	Generation   uint64                    `json:"generation"`
-	Processes    map[string]Process        `json:"processes"`
-	Mappings     map[string]Mapping        `json:"mappings"`
-	Pages        map[string]Page           `json:"pages"`
-	Reservations map[string]Reservation    `json:"reservations"`
-	Batches      map[string]MigrationBatch `json:"batches"`
-	Receipts     map[string][]byte         `json:"receipts"`
-	Now          func() time.Time          `json:"-"`
+	mu             sync.RWMutex
+	Generation     uint64                    `json:"generation"`
+	Processes      map[string]Process        `json:"processes"`
+	Mappings       map[string]Mapping        `json:"mappings"`
+	Pages          map[string]Page           `json:"pages"`
+	SlotGeneration map[string]uint64         `json:"slot_generation"`
+	Reservations   map[string]Reservation    `json:"reservations"`
+	Batches        map[string]MigrationBatch `json:"batches"`
+	Receipts       map[string][]byte         `json:"receipts"`
+	Now            func() time.Time          `json:"-"`
 }
 
 func New() *Store {
-	return &Store{Generation: 1, Processes: map[string]Process{}, Mappings: map[string]Mapping{}, Pages: map[string]Page{}, Reservations: map[string]Reservation{}, Batches: map[string]MigrationBatch{}, Receipts: map[string][]byte{}, Now: time.Now}
+	return &Store{Generation: 1, Processes: map[string]Process{}, Mappings: map[string]Mapping{}, Pages: map[string]Page{}, SlotGeneration: map[string]uint64{}, Reservations: map[string]Reservation{}, Batches: map[string]MigrationBatch{}, Receipts: map[string][]byte{}, Now: time.Now}
 }
 
 func (s *Store) Clone() *Store { s.mu.RLock(); defer s.mu.RUnlock(); return s.cloneLocked() }
@@ -44,6 +45,9 @@ func (s *Store) cloneLocked() *Store {
 	}
 	for k, v := range s.Pages {
 		o.Pages[k] = v
+	}
+	for k, v := range s.SlotGeneration {
+		o.SlotGeneration[k] = v
 	}
 	for k, v := range s.Reservations {
 		o.Reservations[k] = v
@@ -158,8 +162,14 @@ func (s *Store) CreateMapping(m Mapping) error {
 	if _, ok := s.Processes[m.ProcessID]; !ok {
 		return fmt.Errorf("unknown process %q", m.ProcessID)
 	}
-	if _, ok := s.Mappings[m.ID]; ok {
-		return fmt.Errorf("mapping %q already exists", m.ID)
+	if existing, ok := s.Mappings[m.ID]; ok {
+		// A mapping can be recreated after some or all of its pages were
+		// released. The shape must stay identical and the reallocation must
+		// stay inside the original slot range so slot identities stay valid.
+		if existing.ProcessID != m.ProcessID || existing.Kind != m.Kind || existing.PageSize != m.PageSize || m.Length > existing.Length {
+			return fmt.Errorf("mapping %q already exists with an incompatible shape", m.ID)
+		}
+		return nil
 	}
 	if !m.Kind.Valid() || m.PageSize == 0 || m.Length == 0 || m.Length%m.PageSize != 0 {
 		return errors.New("invalid mapping size or page kind")
@@ -168,6 +178,14 @@ func (s *Store) CreateMapping(m Mapping) error {
 	s.Mappings[m.ID] = m
 	s.Generation++
 	return nil
+}
+
+// SlotGenerationAt returns the generation watermark for a page slot. Zero
+// means the slot was never committed.
+func (s *Store) SlotGenerationAt(slot SlotKey) uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.SlotGeneration[slot.String()]
 }
 
 func (s *Store) Reserve(r Reservation, cap uint64) (Reservation, error) {
@@ -213,6 +231,18 @@ func (s *Store) CommitPages(reservationID string, pages []Page) ([]Page, error) 
 		if p.ID.ProcessID != r.ProcessID || p.Node != r.Node || p.Kind != r.Kind {
 			return nil, errors.New("page does not match reservation")
 		}
+		if p.ID.Generation == 0 {
+			return nil, fmt.Errorf("page %s is missing its generation", p.ID.Slot().String())
+		}
+		// A reallocated slot must carry exactly one generation above the
+		// watermark; a stale or reused generation never reaches the ledger.
+		want := s.SlotGeneration[p.ID.Slot().String()] + 1
+		if want == 0 {
+			want = 1
+		}
+		if p.ID.Generation != want {
+			return nil, fmt.Errorf("%w: page %s generation %d, expected %d", ErrConflict, p.ID.String(), p.ID.Generation, want)
+		}
 		total += p.Bytes
 		if _, exists := s.Pages[p.ID.String()]; exists {
 			return nil, fmt.Errorf("page %s already exists", p.ID.String())
@@ -225,11 +255,78 @@ func (s *Store) CommitPages(reservationID string, pages []Page) ([]Page, error) 
 	for i := range pages {
 		pages[i].Charge = pages[i].Bytes
 		pages[i].UpdatedAt = now
+		s.SlotGeneration[pages[i].ID.Slot().String()] = pages[i].ID.Generation
 		s.Pages[pages[i].ID.String()] = pages[i]
 	}
 	delete(s.Reservations, reservationID)
 	s.Generation++
 	return append([]Page(nil), pages...), nil
+}
+
+// ReleasePageResult reports one released page and the charge it carried.
+type ReleasePageResult struct {
+	Page   Page   `json:"page"`
+	Charge uint64 `json:"charge"`
+}
+
+// ReleaseReceipt summarizes an atomic page release.
+type ReleaseReceipt struct {
+	ProcessID string              `json:"process_id"`
+	Released  []ReleasePageResult `json:"released"`
+	Bytes     uint64              `json:"bytes"`
+	Charges   uint64              `json:"charges"`
+}
+
+// ReleasePages atomically removes the named pages. Every id must resolve to a
+// live page at exactly the requested generation, otherwise nothing is
+// released. Charges disappear with the pages and usage recomputes from the
+// surviving set. Slot watermarks are intentionally retained so a later
+// reallocation must use a higher generation.
+func (s *Store) ReleasePages(ids []PageID) (ReleaseReceipt, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(ids) == 0 {
+		return ReleaseReceipt{}, errors.New("at least one page id is required")
+	}
+	pages := make([]Page, 0, len(ids))
+	seen := map[string]bool{}
+	processes := map[string]bool{}
+	for _, id := range ids {
+		key := id.String()
+		if seen[key] {
+			return ReleaseReceipt{}, fmt.Errorf("duplicate release request for %s", key)
+		}
+		seen[key] = true
+		p, ok := s.Pages[key]
+		if !ok {
+			// Distinguish a recycled slot (a newer generation now owns it)
+			// from a slot that never existed.
+			if watermark := s.SlotGeneration[id.Slot().String()]; watermark > 0 {
+				return ReleaseReceipt{}, fmt.Errorf("%w: page %s was released; slot is now at generation %d", ErrConflict, key, watermark)
+			}
+			return ReleaseReceipt{}, fmt.Errorf("unknown page %s", key)
+		}
+		if p.ID.Generation != id.Generation {
+			return ReleaseReceipt{}, fmt.Errorf("%w: page %s generation changed to %d", ErrConflict, key, p.ID.Generation)
+		}
+		pages = append(pages, p)
+		processes[p.ID.ProcessID] = true
+	}
+	receipt := ReleaseReceipt{ProcessID: pages[0].ID.ProcessID, Released: make([]ReleasePageResult, 0, len(pages))}
+	for _, p := range pages {
+		delete(s.Pages, p.ID.String())
+		receipt.Released = append(receipt.Released, ReleasePageResult{Page: p, Charge: p.Charge})
+		receipt.Bytes += p.Bytes
+		receipt.Charges += p.Charge
+	}
+	sort.Slice(receipt.Released, func(i, j int) bool {
+		return receipt.Released[i].Page.ID.String() < receipt.Released[j].Page.ID.String()
+	})
+	for processID := range processes {
+		s.recomputeStrandedLocked(processID)
+	}
+	s.Generation++
+	return receipt, nil
 }
 
 func (s *Store) Page(id PageID) (Page, bool) {

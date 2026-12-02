@@ -38,6 +38,7 @@ type RunReceipt struct {
 	Completed  int                   `json:"completed"`
 	Retriable  int                   `json:"retriable"`
 	Blocked    int                   `json:"blocked"`
+	Conflicts  int                   `json:"conflicts"`
 	MovedBytes uint64                `json:"moved_bytes"`
 }
 
@@ -180,9 +181,29 @@ func (e *Engine) Run(r RunRequest) (RunReceipt, error) {
 		}
 		out.Attempted++
 		page, exists := e.Ledger.Page(m.Page)
-		if !exists || page.Node != m.From || page.ID.Generation != m.Page.Generation {
-			_ = e.Ledger.MarkMoveError(b.ID, i, "page generation or source changed", true)
+		if !exists {
+			// The page was released. If its slot was reallocated, report the
+			// new generation so the stale batch is visibly retired.
+			watermark := e.Ledger.SlotGenerationAt(m.Page.Slot())
+			msg := fmt.Sprintf("page %s was released", m.Page.String())
+			if watermark > m.Page.Generation {
+				msg = fmt.Sprintf("page generation conflict: %s was released and the slot is now at generation %d", m.Page.String(), watermark)
+			}
+			_ = e.Ledger.MarkMoveError(b.ID, i, msg, true)
 			out.Blocked++
+			out.Conflicts++
+			continue
+		}
+		if page.ID.Generation != m.Page.Generation {
+			_ = e.Ledger.MarkMoveError(b.ID, i, fmt.Sprintf("page generation conflict: move targets generation %d but live page is generation %d", m.Page.Generation, page.ID.Generation), true)
+			out.Blocked++
+			out.Conflicts++
+			continue
+		}
+		if page.Node != m.From {
+			_ = e.Ledger.MarkMoveError(b.ID, i, fmt.Sprintf("page source changed: move expects node %d but page is on node %d", m.From, page.Node), true)
+			out.Blocked++
+			out.Conflicts++
 			continue
 		}
 		if page.Pinned {
@@ -211,8 +232,37 @@ func (e *Engine) Run(r RunRequest) (RunReceipt, error) {
 		out.MovedBytes += m.Bytes
 	}
 	b, _ = e.Ledger.Batch(b.ID)
+	b = reconcileState(b)
+	if err := e.Ledger.UpdateBatch(b); err != nil {
+		return out, err
+	}
 	out.Batch = b
 	return out, nil
+}
+
+// reconcileState derives the batch state from every move so a blocked item
+// stays visible even when sibling moves commit afterwards.
+func reconcileState(b ledger.MigrationBatch) ledger.MigrationBatch {
+	hasBlocked, hasPending := false, false
+	for _, m := range b.Moves {
+		switch m.Status {
+		case "blocked":
+			hasBlocked = true
+		case "pending", "retry":
+			hasPending = true
+		}
+	}
+	switch {
+	case hasBlocked:
+		// Blocked items remain visible whether or not sibling moves are
+		// still pending; they never hold back valid items on their own.
+		b.State = ledger.BatchBlocked
+	case hasPending:
+		b.State = ledger.BatchRunning
+	default:
+		b.State = ledger.BatchCompleted
+	}
+	return b
 }
 func (e *Engine) Cancel(id string) (ledger.MigrationBatch, error) {
 	e.mu.Lock()

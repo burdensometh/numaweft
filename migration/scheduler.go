@@ -200,10 +200,22 @@ func (s *Scheduler) Tick() TickReceipt {
 		}
 		item.Attempts++
 		item.Remaining = 0
+		blockedOnly := run.Batch.State == ledger.BatchBlocked
 		for _, m := range run.Batch.Moves {
-			if m.Status != "done" && m.Status != "blocked" {
-				item.Remaining += m.Bytes
+			if m.Status == "blocked" {
+				continue
 			}
+			if m.Status != "done" {
+				item.Remaining += m.Bytes
+				blockedOnly = false
+			}
+		}
+		if blockedOnly {
+			// Nothing actionable remains: blocked items stay reported on the
+			// batch and it leaves the queue instead of spinning each tick.
+			delete(s.queue, item.BatchID)
+			out.Completed = append(out.Completed, item.BatchID)
+			continue
 		}
 		if run.Retriable > 0 {
 			item.ReadyAt = now.Add(s.budget.RetryDelay)

@@ -43,6 +43,8 @@ type Backend interface {
 	Observe(processID string) []Observation
 	InjectMoveFailure(ordinal int, errorText string)
 	RelocateExternally(ledger.PageID, int) error
+	Release(id ledger.PageID) error
+	Rematerialize(Observation) error
 	Snapshot() Snapshot
 	Restore(Snapshot) error
 }
@@ -153,6 +155,55 @@ func (b *Synthetic) RelocateExternally(id ledger.PageID, node int) error {
 	p.Node = node
 	p.Sequence = b.sequence
 	b.pages[id.String()] = p
+	return nil
+}
+
+// Release removes a page from the backend after checking its full identity.
+// A stale generation or unknown slot is rejected so an old batch can never
+// evict a newer generation occupying the same mapping index.
+func (b *Synthetic) Release(id ledger.PageID) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	key := id.String()
+	p, ok := b.pages[key]
+	if !ok {
+		// Search for a recycled slot whose generation moved on, to give the
+		// caller a precise conflict rather than a generic not-found.
+		for _, other := range b.pages {
+			slot := other.Page.Slot()
+			if slot == id.Slot() && other.Page.Generation != id.Generation {
+				return fmt.Errorf("backend generation conflict for %s: slot is now at generation %d", slot.String(), other.Page.Generation)
+			}
+		}
+		return fmt.Errorf("backend page %s not found", key)
+	}
+	if p.Page.Generation != id.Generation {
+		return fmt.Errorf("backend generation conflict for %s", key)
+	}
+	b.sequence++
+	delete(b.pages, key)
+	return nil
+}
+
+// Rematerialize restores a previously released observation. It is used to
+// roll back a release when the ledger cannot commit atomically. An existing
+// entry with the same full identity is left untouched.
+func (b *Synthetic) Rematerialize(o Observation) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	key := o.Page.String()
+	if old, ok := b.pages[key]; ok {
+		if old.Node != o.Node || old.Bytes != o.Bytes || old.Kind != o.Kind {
+			return fmt.Errorf("page %s already materialized differently", key)
+		}
+		return nil
+	}
+	if o.Bytes == 0 || !o.Kind.Valid() {
+		return fmt.Errorf("invalid page %s", key)
+	}
+	b.sequence++
+	o.Sequence = b.sequence
+	b.pages[key] = o
 	return nil
 }
 func (b *Synthetic) Snapshot() Snapshot {

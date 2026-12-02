@@ -14,13 +14,14 @@ import (
 )
 
 type snapshotPayload struct {
-	Generation   uint64            `json:"generation"`
-	Processes    []Process         `json:"processes"`
-	Mappings     []Mapping         `json:"mappings"`
-	Pages        []Page            `json:"pages"`
-	Reservations []Reservation     `json:"reservations"`
-	Batches      []MigrationBatch  `json:"batches"`
-	Receipts     map[string][]byte `json:"receipts"`
+	Generation     uint64            `json:"generation"`
+	Processes      []Process         `json:"processes"`
+	Mappings       []Mapping         `json:"mappings"`
+	Pages          []Page            `json:"pages"`
+	SlotGeneration map[string]uint64 `json:"slot_generation"`
+	Reservations   []Reservation     `json:"reservations"`
+	Batches        []MigrationBatch  `json:"batches"`
+	Receipts       map[string][]byte `json:"receipts"`
 }
 type Envelope struct {
 	Version             int             `json:"version"`
@@ -33,7 +34,7 @@ type Envelope struct {
 func (s *Store) MarshalSnapshot(topologyFingerprint string) ([]byte, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	p := snapshotPayload{Generation: s.Generation, Receipts: map[string][]byte{}}
+	p := snapshotPayload{Generation: s.Generation, SlotGeneration: map[string]uint64{}, Receipts: map[string][]byte{}}
 	for _, v := range s.Processes {
 		p.Processes = append(p.Processes, v)
 	}
@@ -42,6 +43,9 @@ func (s *Store) MarshalSnapshot(topologyFingerprint string) ([]byte, error) {
 	}
 	for _, v := range s.Pages {
 		p.Pages = append(p.Pages, v)
+	}
+	for k, v := range s.SlotGeneration {
+		p.SlotGeneration[k] = v
 	}
 	for _, v := range s.Reservations {
 		p.Reservations = append(p.Reservations, v)
@@ -113,6 +117,21 @@ func storeFromPayload(p snapshotPayload) *Store {
 	for _, v := range p.Pages {
 		s.Pages[v.ID.String()] = v
 	}
+	if len(p.SlotGeneration) > 0 {
+		for k, v := range p.SlotGeneration {
+			s.SlotGeneration[k] = v
+		}
+	} else {
+		// Snapshots written before slot watermarks existed: derive the
+		// high-water mark from the surviving pages so released slots stay
+		// distinguishable after reopen.
+		for _, v := range p.Pages {
+			slot := v.ID.Slot().String()
+			if v.ID.Generation > s.SlotGeneration[slot] {
+				s.SlotGeneration[slot] = v.ID.Generation
+			}
+		}
+	}
 	for _, v := range p.Reservations {
 		s.Reservations[v.ID] = v
 	}
@@ -158,7 +177,14 @@ func decodeV1(data []byte, expected string) (*Store, error) {
 		if p.Charge == 0 {
 			p.Charge = p.Bytes
 		}
+		if p.ID.Generation == 0 {
+			p.ID.Generation = 1
+		}
 		s.Pages[k] = p
+		slot := p.ID.Slot().String()
+		if p.ID.Generation > s.SlotGeneration[slot] {
+			s.SlotGeneration[slot] = p.ID.Generation
+		}
 	}
 	for k, b := range v.Batches {
 		s.Batches[k] = b

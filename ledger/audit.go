@@ -60,6 +60,9 @@ func (s *Store) Audit(t topology.Topology) Audit {
 		if p.Charge != p.Bytes {
 			a.Issues = append(a.Issues, InvariantIssue{Code: "page-charge", Entity: key, Message: "page charge differs from bytes", Repairable: true})
 		}
+		if watermark, known := s.SlotGeneration[p.ID.Slot().String()]; !known || watermark != p.ID.Generation {
+			a.Issues = append(a.Issues, InvariantIssue{Code: "page-generation", Entity: key, Message: "page generation does not match the slot watermark"})
+		}
 		charge := ChargeKey{Node: p.Node, Kind: p.Kind}
 		u := a.Usage[charge]
 		u.Used += p.Bytes
@@ -89,9 +92,17 @@ func (s *Store) Audit(t topology.Topology) Audit {
 			if m.Page.ProcessID != b.ProcessID {
 				a.Issues = append(a.Issues, InvariantIssue{Code: "batch-owner", Entity: fmt.Sprintf("%s/%d", id, i), Message: "move page belongs to another process"})
 			}
+			if watermark, known := s.SlotGeneration[m.Page.Slot().String()]; known && watermark > m.Page.Generation {
+				a.Issues = append(a.Issues, InvariantIssue{Code: "batch-stale-generation", Entity: fmt.Sprintf("%s/%d", id, i), Message: fmt.Sprintf("move references released generation %d; slot %s is now at generation %d", m.Page.Generation, m.Page.Slot(), watermark), Repairable: true})
+			}
 			if m.Status == "done" {
 				moved += m.Bytes
-				if p, ok := s.Pages[m.Page.String()]; !ok || p.Node != m.To || p.LastBatch != id {
+				p, ok := s.Pages[m.Page.String()]
+				if !ok {
+					a.Issues = append(a.Issues, InvariantIssue{Code: "batch-commit", Entity: fmt.Sprintf("%s/%d", id, i), Message: "done move references a page that no longer exists in the ledger"})
+					continue
+				}
+				if p.Node != m.To || p.LastBatch != id {
 					a.Issues = append(a.Issues, InvariantIssue{Code: "batch-commit", Entity: fmt.Sprintf("%s/%d", id, i), Message: "done move is not reflected by the page"})
 				}
 			}

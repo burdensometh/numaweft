@@ -44,6 +44,23 @@ type PageID struct {
 	Generation uint64 `json:"generation"`
 }
 
+// SlotKey identifies a page slot within a mapping independently of its
+// generation. A released slot can be reallocated at the same index with a
+// higher generation; the slot generation watermark makes stale references
+// detectable.
+type SlotKey struct {
+	ProcessID string `json:"process_id"`
+	MappingID string `json:"mapping_id"`
+	Index     uint64 `json:"index"`
+}
+
+func (p PageID) Slot() SlotKey {
+	return SlotKey{ProcessID: p.ProcessID, MappingID: p.MappingID, Index: p.Index}
+}
+func (k SlotKey) String() string {
+	return fmt.Sprintf("%s/%s/%d", k.ProcessID, k.MappingID, k.Index)
+}
+
 func (p PageID) String() string {
 	return fmt.Sprintf("%s/%s/%d@%d", p.ProcessID, p.MappingID, p.Index, p.Generation)
 }

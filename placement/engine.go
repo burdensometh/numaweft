@@ -111,10 +111,18 @@ func (e *Engine) Allocate(r Request) (Receipt, error) {
 	pages := make([]ledger.Page, 0, r.Bytes/pageSize)
 	observed := make([]residency.Observation, 0, cap(pages))
 	for i := uint64(0); i < r.Bytes/pageSize; i++ {
-		id := ledger.PageID{ProcessID: r.ProcessID, MappingID: r.MappingID, Index: i, Generation: 1}
+		slot := ledger.SlotKey{ProcessID: r.ProcessID, MappingID: r.MappingID, Index: i}
+		// A released-and-reallocated slot must come back with a strictly
+		// higher generation so batches planned against the old page fail
+		// their identity checks.
+		gen := e.Ledger.SlotGenerationAt(slot) + 1
+		if gen == 0 {
+			gen = 1
+		}
+		id := ledger.PageID{ProcessID: r.ProcessID, MappingID: r.MappingID, Index: i, Generation: gen}
 		page := ledger.Page{ID: id, Node: chosen.Node, Kind: r.Kind, Bytes: pageSize, Pinned: r.Pinned}
 		pages = append(pages, page)
-		observed = append(observed, residency.Observation{Page: id, Node: chosen.Node, Kind: r.Kind, Bytes: pageSize, Generation: 1})
+		observed = append(observed, residency.Observation{Page: id, Node: chosen.Node, Kind: r.Kind, Bytes: pageSize, Generation: gen})
 	}
 	if err := e.Backend.Materialize(observed); err != nil {
 		e.Ledger.ReleaseReservation(reservationID)

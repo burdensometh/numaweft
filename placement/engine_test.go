@@ -77,5 +77,7 @@ func (sizedBackend) Move(residency.MoveRequest) (residency.MoveReceipt, error) {
 func (sizedBackend) Observe(string) []residency.Observation      { return nil }
 func (sizedBackend) InjectMoveFailure(int, string)               {}
 func (sizedBackend) RelocateExternally(ledger.PageID, int) error { return nil }
+func (sizedBackend) Release(ledger.PageID) error                 { return nil }
+func (sizedBackend) Rematerialize(residency.Observation) error   { return nil }
 func (sizedBackend) Snapshot() residency.Snapshot                { return residency.Snapshot{} }
 func (sizedBackend) Restore(residency.Snapshot) error            { return nil }

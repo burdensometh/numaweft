@@ -1,0 +1,10 @@
+{"id":"01","op":"load_topology","topology":{"version":2,"epoch":1,"nodes":[{"id":0,"cpus":[0,1],"tier":"dram","online":true,"base_capacity":65536,"huge_capacity":8388608,"base_page_size":4096,"huge_page_size":2097152},{"id":1,"cpus":[2,3],"tier":"dram","online":true,"base_capacity":65536,"huge_capacity":8388608,"base_page_size":4096,"huge_page_size":2097152}],"distances":[{"from":0,"to":0,"value":10},{"from":0,"to":1,"value":20},{"from":1,"to":0,"value":21},{"from":1,"to":1,"value":10}]}}
+{"id":"02","op":"register_process","process":{"id":"web-7","cpus":[0],"allowed_nodes":[0,1],"preferred_tiers":["dram"]}}
+{"id":"03","op":"allocate","allocation":{"request_id":"alloc-1","process_id":"web-7","mapping_id":"heap","kind":"base","bytes":8192}}
+{"id":"04","op":"plan_migration","plan":{"batch_id":"old-batch","process_id":"web-7","target_nodes":[1],"include_cold":true}}
+{"id":"05","op":"release_pages","pages":[{"process_id":"web-7","mapping_id":"heap","index":0,"generation":1}]}
+{"id":"06","op":"allocate","allocation":{"request_id":"alloc-2","process_id":"web-7","mapping_id":"heap","kind":"base","bytes":4096}}
+{"id":"07","op":"run_migration","run":{"batch_id":"old-batch","retry_failures":true}}
+{"id":"08","op":"plan_migration","plan":{"batch_id":"new-batch","process_id":"web-7","target_nodes":[1],"include_cold":true}}
+{"id":"09","op":"run_migration","run":{"batch_id":"new-batch","retry_failures":true}}
+{"id":"10","op":"verify","process_id":"web-7"}

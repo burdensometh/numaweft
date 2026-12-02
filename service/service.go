@@ -44,6 +44,9 @@ func (s *Service) Topology() topology.Topology {
 }
 func (s *Service) Ledger() *ledger.Store         { return s.ledger }
 func (s *Service) Backend() *residency.Synthetic { return s.backend }
+func (s *Service) MigrationEngine() *migration.Engine {
+	return s.migrator
+}
 func (s *Service) RegisterProcess(p ledger.Process) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -71,6 +74,56 @@ func (s *Service) RunMigration(r migration.RunRequest) (migration.RunReceipt, er
 }
 func (s *Service) Verify(processID string) verify.Report {
 	return verify.Run(s.Topology(), s.ledger, s.backend, processID)
+}
+
+// ReleasePages releases pages across all three subsystems: the residency
+// backend drops the physical observations first, then the ledger removes the
+// pages and their charges atomically. If the ledger commit fails, every
+// backend observation is rematerialized so the two views cannot diverge.
+func (s *Service) ReleasePages(ids []ledger.PageID) (ledger.ReleaseReceipt, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(ids) == 0 {
+		return ledger.ReleaseReceipt{}, errors.New("at least one page id is required")
+	}
+	// Validate against the ledger while holding the lock so a concurrent
+	// reallocation cannot recycle a slot mid-release.
+	observations := make([]residency.Observation, 0, len(ids))
+	for _, id := range ids {
+		page, ok := s.ledger.Page(id)
+		if !ok {
+			if watermark := s.ledger.SlotGenerationAt(id.Slot()); watermark > 0 {
+				return ledger.ReleaseReceipt{}, fmt.Errorf("%w: page %s was released; slot is now at generation %d", ledger.ErrConflict, id.String(), watermark)
+			}
+			return ledger.ReleaseReceipt{}, fmt.Errorf("unknown page %s", id.String())
+		}
+		if page.ID.Generation != id.Generation {
+			return ledger.ReleaseReceipt{}, fmt.Errorf("%w: page %s generation changed to %d", ledger.ErrConflict, id.String(), page.ID.Generation)
+		}
+		observations = append(observations, residency.Observation{Page: page.ID, Node: page.Node, Kind: page.Kind, Bytes: page.Bytes, Generation: page.ID.Generation})
+	}
+	released := 0
+	for _, id := range ids {
+		if err := s.backend.Release(id); err != nil {
+			for _, o := range observations[:released] {
+				if rbErr := s.backend.Rematerialize(o); rbErr != nil {
+					return ledger.ReleaseReceipt{}, fmt.Errorf("backend release failed: %w; rollback also failed: %v", err, rbErr)
+				}
+			}
+			return ledger.ReleaseReceipt{}, fmt.Errorf("backend release failed: %w", err)
+		}
+		released++
+	}
+	receipt, err := s.ledger.ReleasePages(ids)
+	if err != nil {
+		for _, o := range observations {
+			if rbErr := s.backend.Rematerialize(o); rbErr != nil {
+				return ledger.ReleaseReceipt{}, fmt.Errorf("ledger release failed: %w; backend rollback also failed: %v", err, rbErr)
+			}
+		}
+		return ledger.ReleaseReceipt{}, err
+	}
+	return receipt, nil
 }
 
 type RebindReceipt struct {
@@ -145,6 +198,7 @@ type Request struct {
 	AllowedNodes   []int                  `json:"allowed_nodes,omitempty"`
 	BatchID        string                 `json:"batch_id,omitempty"`
 	Page           *ledger.PageID         `json:"page,omitempty"`
+	Pages          []ledger.PageID        `json:"pages,omitempty"`
 	Pinned         *bool                  `json:"pinned,omitempty"`
 	Hotness        *uint64                `json:"hotness,omitempty"`
 	Node           int                    `json:"node,omitempty"`
@@ -223,6 +277,11 @@ func (r *Router) handle(q Request) (any, error) {
 			return nil, errors.New("allocation is required")
 		}
 		return s.Allocate(*q.Allocation)
+	case "release_pages":
+		if len(q.Pages) == 0 {
+			return nil, errors.New("pages are required")
+		}
+		return s.ReleasePages(q.Pages)
 	case "set_hotness":
 		if q.Page == nil || q.Hotness == nil {
 			return nil, errors.New("page and hotness are required")
