@@ -22,6 +22,7 @@ type Process struct {
 	CPUs             []int        `json:"cpus"`
 	AllowedNodes     []int        `json:"allowed_nodes"`
 	PreferredTiers   []string     `json:"preferred_tiers"`
+	PolicyName       string       `json:"policy_name,omitempty"`
 	State            ProcessState `json:"state"`
 	PolicyGeneration uint64       `json:"policy_generation"`
 	StrandedBytes    uint64       `json:"stranded_bytes"`

@@ -12,36 +12,39 @@ import (
 	"time"
 
 	"numaweft/ledger"
+	"numaweft/placement"
 	"numaweft/residency"
 	"numaweft/topology"
 )
 
 type checkpoint struct {
-	Version   int                `json:"version"`
-	CreatedAt time.Time          `json:"created_at"`
-	Topology  topology.Topology  `json:"topology"`
-	Ledger    json.RawMessage    `json:"ledger"`
-	Residency residency.Snapshot `json:"residency"`
-	Checksum  string             `json:"checksum"`
+	Version   int                  `json:"version"`
+	CreatedAt time.Time            `json:"created_at"`
+	Topology  topology.Topology    `json:"topology"`
+	Ledger    json.RawMessage      `json:"ledger"`
+	Residency residency.Snapshot   `json:"residency"`
+	Policies  *placement.PolicySet `json:"policies,omitempty"`
+	Checksum  string               `json:"checksum"`
 }
 type checkpointBody struct {
-	Topology  topology.Topology  `json:"topology"`
-	Ledger    json.RawMessage    `json:"ledger"`
-	Residency residency.Snapshot `json:"residency"`
+	Topology  topology.Topology    `json:"topology"`
+	Ledger    json.RawMessage      `json:"ledger"`
+	Residency residency.Snapshot   `json:"residency"`
+	Policies  *placement.PolicySet `json:"policies,omitempty"`
 }
 
-func saveCheckpoint(path string, t topology.Topology, l *ledger.Store, b residency.Backend) error {
+func saveCheckpoint(path string, t topology.Topology, l *ledger.Store, b residency.Backend, ps *placement.PolicySet) error {
 	raw, err := l.MarshalSnapshot(t.Fingerprint())
 	if err != nil {
 		return err
 	}
-	body := checkpointBody{Topology: t, Ledger: raw, Residency: b.Snapshot()}
+	body := checkpointBody{Topology: t, Ledger: raw, Residency: b.Snapshot(), Policies: ps}
 	canonical, err := canonicalCheckpoint(body)
 	if err != nil {
 		return err
 	}
 	sum := sha256.Sum256(canonical)
-	c := checkpoint{Version: 1, CreatedAt: time.Now().UTC(), Topology: t, Ledger: raw, Residency: body.Residency, Checksum: hex.EncodeToString(sum[:])}
+	c := checkpoint{Version: 1, CreatedAt: time.Now().UTC(), Topology: t, Ledger: raw, Residency: body.Residency, Policies: ps, Checksum: hex.EncodeToString(sum[:])}
 	data, err := json.MarshalIndent(c, "", "  ")
 	if err != nil {
 		return err
@@ -77,36 +80,41 @@ func saveCheckpoint(path string, t topology.Topology, l *ledger.Store, b residen
 	ok = true
 	return nil
 }
-func loadCheckpoint(path string) (topology.Topology, *ledger.Store, *residency.Synthetic, error) {
+func loadCheckpoint(path string) (topology.Topology, *ledger.Store, *residency.Synthetic, *placement.PolicySet, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return topology.Topology{}, nil, nil, err
+		return topology.Topology{}, nil, nil, nil, err
 	}
 	var c checkpoint
 	if err = json.Unmarshal(b, &c); err != nil {
-		return topology.Topology{}, nil, nil, err
+		return topology.Topology{}, nil, nil, nil, err
 	}
 	if c.Version != 1 {
-		return topology.Topology{}, nil, nil, fmt.Errorf("unsupported checkpoint version %d", c.Version)
+		return topology.Topology{}, nil, nil, nil, fmt.Errorf("unsupported checkpoint version %d", c.Version)
 	}
-	body := checkpointBody{Topology: c.Topology, Ledger: c.Ledger, Residency: c.Residency}
+	body := checkpointBody{Topology: c.Topology, Ledger: c.Ledger, Residency: c.Residency, Policies: c.Policies}
 	canonical, _ := canonicalCheckpoint(body)
 	sum := sha256.Sum256(canonical)
 	if hex.EncodeToString(sum[:]) != c.Checksum {
-		return topology.Topology{}, nil, nil, errors.New("checkpoint checksum mismatch")
+		return topology.Topology{}, nil, nil, nil, errors.New("checkpoint checksum mismatch")
 	}
 	if err = c.Topology.Validate(); err != nil {
-		return topology.Topology{}, nil, nil, err
+		return topology.Topology{}, nil, nil, nil, err
 	}
 	l, err := ledger.UnmarshalSnapshot(c.Ledger, c.Topology.Fingerprint())
 	if err != nil {
-		return topology.Topology{}, nil, nil, err
+		return topology.Topology{}, nil, nil, nil, err
 	}
 	backend := residency.NewSynthetic()
 	if err = backend.Restore(c.Residency); err != nil {
-		return topology.Topology{}, nil, nil, err
+		return topology.Topology{}, nil, nil, nil, err
 	}
-	return c.Topology, l, backend, nil
+	if c.Policies != nil {
+		if err = c.Policies.Validate(); err != nil {
+			return topology.Topology{}, nil, nil, nil, fmt.Errorf("checkpoint policy set invalid: %w", err)
+		}
+	}
+	return c.Topology, l, backend, c.Policies, nil
 }
 
 func canonicalCheckpoint(body checkpointBody) ([]byte, error) {

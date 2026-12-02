@@ -63,6 +63,24 @@ func (s *Service) RegisterProcess(p ledger.Process) error {
 func (s *Service) Allocate(r placement.Request) (placement.Receipt, error) {
 	return s.placer.Allocate(r)
 }
+
+// SetPolicySet installs the placement policy catalog (named policies and
+// process bindings) used by allocations without an inline policy.
+func (s *Service) SetPolicySet(ps *placement.PolicySet) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.placer.SetPolicySet(ps)
+}
+
+// PolicyCatalog returns the currently installed policy catalog, if any.
+func (s *Service) PolicyCatalog() *placement.PolicySet {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.placer == nil {
+		return nil
+	}
+	return s.placer.PolicyCatalog()
+}
 func (s *Service) PlanMigration(r migration.PlanRequest) (migration.PlanReceipt, error) {
 	return s.migrator.Plan(r)
 }
@@ -121,15 +139,24 @@ func (s *Service) SetNodeOnline(id int, online bool) error {
 func (s *Service) Checkpoint(path string) error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return saveCheckpoint(path, s.topo, s.ledger, s.backend)
+	var ps *placement.PolicySet
+	if s.placer != nil {
+		ps = s.placer.PolicyCatalog()
+	}
+	return saveCheckpoint(path, s.topo, s.ledger, s.backend, ps)
 }
 func Reopen(path string) (*Service, error) {
-	t, l, b, err := loadCheckpoint(path)
+	t, l, b, ps, err := loadCheckpoint(path)
 	if err != nil {
 		return nil, err
 	}
 	s := &Service{topo: t, ledger: l, backend: b}
 	s.wire()
+	if ps != nil {
+		if err := s.placer.SetPolicySet(ps); err != nil {
+			return nil, err
+		}
+	}
 	return s, nil
 }
 
@@ -141,6 +168,8 @@ type Request struct {
 	Allocation     *placement.Request     `json:"allocation,omitempty"`
 	Plan           *migration.PlanRequest `json:"plan,omitempty"`
 	Run            *migration.RunRequest  `json:"run,omitempty"`
+	PolicySet      *placement.PolicySet   `json:"policy_set,omitempty"`
+	Policies       *placement.PolicySet   `json:"policies,omitempty"`
 	ProcessID      string                 `json:"process_id,omitempty"`
 	AllowedNodes   []int                  `json:"allowed_nodes,omitempty"`
 	BatchID        string                 `json:"batch_id,omitempty"`
@@ -175,6 +204,12 @@ func (r *Router) Handle(q Request) Response {
 	result, err := r.handle(q)
 	if err != nil {
 		resp.Error = err.Error()
+		// A rejected allocation carries the explained candidate verdicts in
+		// the returned receipt; surface it so JSON/HTTP callers can inspect
+		// every candidate instead of only the aggregated error string.
+		if rec, ok := result.(placement.Receipt); ok && len(rec.Candidates) > 0 {
+			resp.Result = rec
+		}
 		return resp
 	}
 	resp.OK = true
@@ -218,6 +253,27 @@ func (r *Router) handle(q Request) (any, error) {
 			return nil, errors.New("process is required")
 		}
 		return q.Process, s.RegisterProcess(*q.Process)
+	case "set_policy", "load_policy", "put_policy":
+		ps := q.PolicySet
+		if ps == nil {
+			ps = q.Policies
+		}
+		if ps == nil {
+			return nil, errors.New("policy_set is required")
+		}
+		if err := s.SetPolicySet(ps); err != nil {
+			return nil, err
+		}
+		names := make([]string, 0, len(ps.Policies))
+		for name := range ps.Policies {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		return map[string]any{
+			"default":          ps.Default,
+			"policies":         names,
+			"process_bindings": ps.ProcessBindings,
+		}, nil
 	case "allocate":
 		if q.Allocation == nil {
 			return nil, errors.New("allocation is required")

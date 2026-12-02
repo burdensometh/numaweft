@@ -17,6 +17,26 @@ const (
 	ConstraintPreferred ConstraintMode = "preferred"
 )
 
+// Stable per-candidate reason codes. Hard-constraint codes also become the
+// Candidate.Rejected value of the first violated hard rule; every applicable
+// code (hard and soft) is listed in Candidate.Reasons in evaluation order.
+const (
+	ReasonUnknownNode     = "unknown-node"
+	ReasonOffline         = "offline"
+	ReasonNodeUnavailable = "node-unavailable"
+	ReasonCapacity        = "capacity"
+	ReasonDistance        = "distance"
+	ReasonMinimumFree     = "minimum-free"
+	ReasonHardShare       = "hard-share"
+	ReasonRequiredTier    = "required-tier"
+	ReasonMaximumDistance = "maximum-distance"
+	ReasonMissingDistance = "missing-distance"
+	ReasonSoftShare       = "soft-share"
+	ReasonDistancePenalty = "distance-penalty"
+	ReasonPreferredTier   = "preferred-tier"
+	ReasonSpread          = "spread"
+)
+
 type TierRule struct {
 	Tier   string         `json:"tier"`
 	Mode   ConstraintMode `json:"mode"`
@@ -126,7 +146,7 @@ func EvaluatePolicy(policy Policy, t topology.Topology, store *ledger.Store, pro
 		node, ok := t.Nodes[id]
 		if !ok || !node.Online {
 			e.Allowed = false
-			e.Reasons = append(e.Reasons, "node-unavailable")
+			e.Reasons = append(e.Reasons, ReasonNodeUnavailable)
 			out = append(out, e)
 			continue
 		}
@@ -137,16 +157,16 @@ func EvaluatePolicy(policy Policy, t topology.Topology, store *ledger.Store, pro
 		}
 		if e.Free < bytes+policy.MinFree[kind] {
 			e.Allowed = false
-			e.Reasons = append(e.Reasons, "minimum-free")
+			e.Reasons = append(e.Reasons, ReasonMinimumFree)
 		}
 		if rule, ok := policy.Share[kind]; ok {
 			next := e.ProcessUse + bytes
 			if rule.HardBytes > 0 && next > rule.HardBytes {
 				e.Allowed = false
-				e.Reasons = append(e.Reasons, "hard-share")
+				e.Reasons = append(e.Reasons, ReasonHardShare)
 			} else if rule.SoftBytes > 0 && next > rule.SoftBytes {
 				e.Penalty += (next - rule.SoftBytes) / max(1, node.PageSize[kind]) * rule.Weight
-				e.Reasons = append(e.Reasons, "soft-share")
+				e.Reasons = append(e.Reasons, ReasonSoftShare)
 			}
 		}
 		matchedTier := false
@@ -164,7 +184,7 @@ func EvaluatePolicy(policy Policy, t topology.Topology, store *ledger.Store, pro
 		}
 		if requiredTier && !matchedTier {
 			e.Allowed = false
-			e.Reasons = append(e.Reasons, "required-tier")
+			e.Reasons = append(e.Reasons, ReasonRequiredTier)
 		}
 		if policy.Distance != nil {
 			worst := uint32(0)
@@ -172,7 +192,7 @@ func EvaluatePolicy(policy Policy, t topology.Topology, store *ledger.Store, pro
 				d, ok := t.Distance(src, id)
 				if !ok {
 					e.Allowed = false
-					e.Reasons = append(e.Reasons, "missing-distance")
+					e.Reasons = append(e.Reasons, ReasonMissingDistance)
 					continue
 				}
 				if d > worst {
@@ -182,16 +202,16 @@ func EvaluatePolicy(policy Policy, t topology.Topology, store *ledger.Store, pro
 			if worst > policy.Distance.Maximum {
 				if policy.Distance.Mode == ConstraintRequired {
 					e.Allowed = false
-					e.Reasons = append(e.Reasons, "maximum-distance")
+					e.Reasons = append(e.Reasons, ReasonMaximumDistance)
 				} else {
 					e.Penalty += uint64(worst-policy.Distance.Maximum) * policy.Distance.Weight
-					e.Reasons = append(e.Reasons, "distance-penalty")
+					e.Reasons = append(e.Reasons, ReasonDistancePenalty)
 				}
 			}
 		}
 		if policy.SpreadNodes > 0 && len(occupied) < policy.SpreadNodes && occupied[id] {
 			e.Penalty += 1_000_000_000
-			e.Reasons = append(e.Reasons, "spread")
+			e.Reasons = append(e.Reasons, ReasonSpread)
 		}
 		out = append(out, e)
 	}
