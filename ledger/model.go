@@ -117,6 +117,7 @@ type MigrationBatch struct {
 	State            BatchState `json:"state"`
 	MovedBytes       uint64     `json:"moved_bytes"`
 	BlockedBytes     uint64     `json:"blocked_bytes"`
+	ReplanCount      uint32     `json:"replan_count,omitempty"`
 	CreatedAt        time.Time  `json:"created_at"`
 	UpdatedAt        time.Time  `json:"updated_at"`
 }

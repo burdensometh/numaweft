@@ -8,7 +8,7 @@ The JSON command reads one request per line and writes one receipt per line:
 go run ./cmd/numaweft < examples/session.jsonl
 ```
 
-The first request is normally `load_topology`, followed by `register_process`, `allocate`, `plan_migration`, `run_migration`, `verify`, `checkpoint` or `reopen`. Every receipt contains a stable operation status and the relevant byte, node, generation or issue values. See `examples/session.jsonl` for an end-to-end run and `docs/protocol.md` for the request shapes.
+The first request is normally `load_topology`, followed by `register_process`, `allocate`, `plan_migration`, `run_migration`, `verify`, `checkpoint` or `reopen`. Every receipt contains a stable operation status and the relevant byte, node, generation or issue values. See `examples/session.jsonl` for an end-to-end run and `docs/protocol.md` for the request shapes. `examples/replan.jsonl` exercises safe replanning after a planned target goes offline: completed moves keep their receipts, the remaining pages are rerouted by current allowed nodes/capacity/directed distance, and `moved_bytes` is not double-counted.
 
 Run the native checks with:
 

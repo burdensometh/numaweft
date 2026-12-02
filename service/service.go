@@ -66,6 +66,25 @@ func (s *Service) Allocate(r placement.Request) (placement.Receipt, error) {
 func (s *Service) PlanMigration(r migration.PlanRequest) (migration.PlanReceipt, error) {
 	return s.migrator.Plan(r)
 }
+func (s *Service) ReplanMigration(r migration.ReplanRequest) (migration.ReplanReceipt, error) {
+	return s.migrator.Replan(r)
+}
+
+// Replan is a convenience wrapper for the common batch-only replan call; the
+// engine derives the current candidate set from the process's allowed nodes.
+func (s *Service) Replan(batchID, processID string, targetNodes []int) (migration.ReplanReceipt, error) {
+	return s.migrator.Replan(migration.ReplanRequest{BatchID: batchID, ProcessID: processID, TargetNodes: targetNodes})
+}
+
+// ReplanBatch replans the unfinished items of a batch and returns the updated
+// batch, preserving all completed moves and their accumulated bytes.
+func (s *Service) ReplanBatch(batchID string) (ledger.MigrationBatch, error) {
+	r, err := s.migrator.Replan(migration.ReplanRequest{BatchID: batchID})
+	if err != nil {
+		return ledger.MigrationBatch{}, err
+	}
+	return r.Batch, nil
+}
 func (s *Service) RunMigration(r migration.RunRequest) (migration.RunReceipt, error) {
 	return s.migrator.Run(r)
 }
@@ -118,6 +137,23 @@ func (s *Service) SetNodeOnline(id int, online bool) error {
 	defer s.mu.Unlock()
 	return s.topo.SetOnline(id, online)
 }
+
+// ReplaceTopology installs a new validated topology (for example one where a
+// node was removed). The epoch advances exactly once; the migration engine
+// observes the replacement through its topology provider.
+func (s *Service) ReplaceTopology(next topology.Topology) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := next.Validate(); err != nil {
+		return err
+	}
+	if next.Fingerprint() == s.topo.Fingerprint() {
+		return nil
+	}
+	next.Epoch = s.topo.Epoch + 1
+	s.topo = next.Clone()
+	return nil
+}
 func (s *Service) Checkpoint(path string) error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -134,24 +170,26 @@ func Reopen(path string) (*Service, error) {
 }
 
 type Request struct {
-	ID             string                 `json:"id"`
-	Op             string                 `json:"op"`
-	Topology       json.RawMessage        `json:"topology,omitempty"`
-	Process        *ledger.Process        `json:"process,omitempty"`
-	Allocation     *placement.Request     `json:"allocation,omitempty"`
-	Plan           *migration.PlanRequest `json:"plan,omitempty"`
-	Run            *migration.RunRequest  `json:"run,omitempty"`
-	ProcessID      string                 `json:"process_id,omitempty"`
-	AllowedNodes   []int                  `json:"allowed_nodes,omitempty"`
-	BatchID        string                 `json:"batch_id,omitempty"`
-	Page           *ledger.PageID         `json:"page,omitempty"`
-	Pinned         *bool                  `json:"pinned,omitempty"`
-	Hotness        *uint64                `json:"hotness,omitempty"`
-	Node           int                    `json:"node,omitempty"`
-	Online         *bool                  `json:"online,omitempty"`
-	FailureOrdinal int                    `json:"failure_ordinal,omitempty"`
-	FailureMessage string                 `json:"failure_message,omitempty"`
-	Path           string                 `json:"path,omitempty"`
+	ID             string                   `json:"id"`
+	Op             string                   `json:"op"`
+	Topology       json.RawMessage          `json:"topology,omitempty"`
+	Process        *ledger.Process          `json:"process,omitempty"`
+	Allocation     *placement.Request       `json:"allocation,omitempty"`
+	Plan           *migration.PlanRequest   `json:"plan,omitempty"`
+	Replan         *migration.ReplanRequest `json:"replan,omitempty"`
+	Run            *migration.RunRequest    `json:"run,omitempty"`
+	ProcessID      string                   `json:"process_id,omitempty"`
+	AllowedNodes   []int                    `json:"allowed_nodes,omitempty"`
+	TargetNodes    []int                    `json:"target_nodes,omitempty"`
+	BatchID        string                   `json:"batch_id,omitempty"`
+	Page           *ledger.PageID           `json:"page,omitempty"`
+	Pinned         *bool                    `json:"pinned,omitempty"`
+	Hotness        *uint64                  `json:"hotness,omitempty"`
+	Node           int                      `json:"node,omitempty"`
+	Online         *bool                    `json:"online,omitempty"`
+	FailureOrdinal int                      `json:"failure_ordinal,omitempty"`
+	FailureMessage string                   `json:"failure_message,omitempty"`
+	Path           string                   `json:"path,omitempty"`
 }
 type Response struct {
 	ID     string `json:"id,omitempty"`
@@ -238,6 +276,24 @@ func (r *Router) handle(q Request) (any, error) {
 			return nil, errors.New("plan is required")
 		}
 		return s.PlanMigration(*q.Plan)
+	case "replan_migration", "replan":
+		req := migration.ReplanRequest{}
+		if q.Replan != nil {
+			req = *q.Replan
+		}
+		if req.BatchID == "" {
+			req.BatchID = q.BatchID
+		}
+		if req.ProcessID == "" {
+			req.ProcessID = q.ProcessID
+		}
+		if len(req.TargetNodes) == 0 && len(q.TargetNodes) > 0 {
+			req.TargetNodes = append([]int(nil), q.TargetNodes...)
+		}
+		if req.BatchID == "" {
+			return nil, errors.New("batch_id is required")
+		}
+		return s.ReplanMigration(req)
 	case "run_migration":
 		if q.Run == nil {
 			return nil, errors.New("run is required")
@@ -254,6 +310,19 @@ func (r *Router) handle(q Request) (any, error) {
 			return nil, errors.New("online is required")
 		}
 		return map[string]any{"node": q.Node, "online": *q.Online}, s.SetNodeOnline(q.Node, *q.Online)
+	case "update_topology", "replace_topology":
+		if len(q.Topology) == 0 {
+			return nil, errors.New("topology is required")
+		}
+		t, err := topology.Decode(q.Topology)
+		if err != nil {
+			return nil, err
+		}
+		if err := s.ReplaceTopology(t); err != nil {
+			return nil, err
+		}
+		current := s.Topology()
+		return map[string]any{"fingerprint": current.Fingerprint(), "epoch": current.Epoch, "nodes": current.NodeIDs(false)}, nil
 	case "inject_move_failure":
 		s.backend.InjectMoveFailure(q.FailureOrdinal, q.FailureMessage)
 		return map[string]any{"ordinal": q.FailureOrdinal}, nil

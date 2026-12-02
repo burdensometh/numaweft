@@ -18,6 +18,9 @@ type PlanRequest struct {
 	MinimumHotness uint64 `json:"minimum_hotness,omitempty"`
 	IncludeCold    bool   `json:"include_cold,omitempty"`
 	Reason         string `json:"reason,omitempty"`
+	// Replan re-plans the unfinished items of an existing batch instead of
+	// returning its stored plan. Completed moves are preserved verbatim.
+	Replan bool `json:"replan,omitempty"`
 }
 type PlanReceipt struct {
 	Batch         ledger.MigrationBatch `json:"batch"`
@@ -59,6 +62,18 @@ func (e *Engine) Plan(r PlanRequest) (PlanReceipt, error) {
 		return PlanReceipt{}, errors.New("batch and process ids are required")
 	}
 	if old, ok := e.Ledger.Batch(r.BatchID); ok {
+		if r.Replan {
+			rr, err := e.replanLocked(ReplanRequest{
+				BatchID:     r.BatchID,
+				ProcessID:   r.ProcessID,
+				TargetNodes: r.TargetNodes,
+				Reason:      r.Reason,
+			})
+			if err != nil {
+				return PlanReceipt{}, err
+			}
+			return PlanReceipt{Batch: rr.Batch, Considered: len(rr.Batch.Moves), Bytes: sumMoves(rr.Batch.Moves)}, nil
+		}
 		return PlanReceipt{Batch: old, Bytes: sumMoves(old.Moves)}, nil
 	}
 	p, ok := e.Ledger.Process(r.ProcessID)
