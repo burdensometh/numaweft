@@ -113,6 +113,157 @@ func (s *Service) Rebind(processID string, nodes []int, batchID string) (RebindR
 	return out, nil
 }
 
+// UpgradeBlock records a batch item that the upgrade could not carry forward
+// because the target or source it needs is not described by the upgraded
+// topology or the batch's frozen distance basis.
+type UpgradeBlock struct {
+	BatchID string `json:"batch_id"`
+	Move    int    `json:"move"`
+	Page    string `json:"page,omitempty"`
+	Node    int    `json:"node"`
+	Reason  string `json:"reason"`
+}
+
+// UpgradeReceipt reports a v1 -> v2 topology promotion. FrozenBatches lists the
+// batches whose original distance basis was pinned so their remaining moves
+// keep running against the distances that chose them.
+type UpgradeReceipt struct {
+	FromVersion     int            `json:"from_version"`
+	ToVersion       int            `json:"to_version"`
+	FromFingerprint string         `json:"from_fingerprint"`
+	ToFingerprint   string         `json:"to_fingerprint"`
+	FrozenBatches   []string       `json:"frozen_batches"`
+	Blocked         []UpgradeBlock `json:"blocked,omitempty"`
+	Nodes           []int          `json:"nodes"`
+}
+
+// UpgradeTopology promotes the live topology to the directional v2 model while
+// preserving the ledger exactly as it stands. Completed moves keep their pages
+// and charges untouched (nothing is re-created or re-billed), in-flight and
+// not-yet-run batches have their original distance basis frozen so they
+// continue against the distances that planned them, and only subsequently
+// planned batches record the new directional distances.
+//
+// A move whose target or source is not described by the upgraded topology or
+// the frozen basis cannot be guessed at; it is explicitly blocked rather than
+// silently dropped or re-routed. An invalid target topology is rejected before
+// any mutation, so a failed upgrade leaves the current service unchanged.
+func (s *Service) UpgradeTopology(next topology.Topology) (UpgradeReceipt, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur := s.topo
+	if cur.Version >= 2 && !cur.Symmetric() {
+		return UpgradeReceipt{}, errors.New("topology already carries directional distances")
+	}
+	// A v1 target document is normalized to the directional model first, so a
+	// caller can pass either the legacy symmetric topology or a ready v2 one.
+	next = next.Clone()
+	if next.Version < 2 {
+		if _, err := next.UpgradeDirectional(next.Epoch); err != nil {
+			return UpgradeReceipt{}, err
+		}
+	}
+	if next.Version != 2 {
+		return UpgradeReceipt{}, fmt.Errorf("upgrade target topology must be version 2, got %d", next.Version)
+	}
+	if err := next.Validate(); err != nil {
+		return UpgradeReceipt{}, err
+	}
+
+	updates := map[string]ledger.MigrationBatch{}
+	frozen := []string{}
+	blocked := []UpgradeBlock{}
+	for _, b := range s.ledger.AllBatches() {
+		if b.State == ledger.BatchCompleted || b.State == ledger.BatchCancelled || b.State == ledger.BatchFailed {
+			// Terminal batches have no outstanding work to re-evaluate and are
+			// never touched by the upgrade.
+			continue
+		}
+		nb := b
+		changed := false
+		if nb.DistanceBasis == nil {
+			// Freeze the distances the batch was actually planned under. This is
+			// the pre-upgrade (symmetric v1) basis, never the new v2 matrix.
+			nb.DistanceBasis = topology.CloneDistances(cur.Distances)
+			nb.DistanceVersion = cur.Version
+			frozen = append(frozen, b.ID)
+			changed = true
+		}
+		p, haveProcess := s.ledger.Process(b.ProcessID)
+		for i, m := range nb.Moves {
+			// A completed move stays completed: its page, charge and receipt are
+			// already recorded and are never touched again. A blocked move is
+			// already terminal for this batch. Only outstanding work is
+			// re-examined for validity under the upgraded topology.
+			if m.Status == "done" || m.Status == "blocked" {
+				continue
+			}
+			reason := ""
+			if !next.HasNode(m.To) {
+				reason = "target node not described by upgraded topology"
+			} else if !next.Nodes[m.To].Online {
+				reason = "target node offline in upgraded topology"
+			} else if haveProcess && !ledger.ContainsInt(p.AllowedNodes, m.To) {
+				reason = "target node no longer allowed"
+			} else if _, ok := nb.DistanceBasis[m.From]; !ok {
+				reason = "source node not described by batch distance basis"
+			} else if _, ok := nb.DistanceBasis[m.From][m.To]; !ok {
+				reason = "target node not described by batch distance basis"
+			}
+			if reason == "" {
+				continue
+			}
+			m.Status = "blocked"
+			m.Error = reason
+			nb.Moves[i] = m
+			// Only count bytes we have not already charged as blocked.
+			nb.BlockedBytes += m.Bytes
+			blocked = append(blocked, UpgradeBlock{BatchID: b.ID, Move: i, Page: m.Page.String(), Node: m.To, Reason: reason})
+			changed = true
+		}
+		if changed {
+			updates[b.ID] = nb
+		}
+	}
+	if err := s.ledger.ApplyBatchUpdates(updates); err != nil {
+		return UpgradeReceipt{}, err
+	}
+	// The promotion is itself an epoch bump; compute the receipt fingerprint
+	// from the topology that will actually be live afterwards.
+	next.Epoch = cur.Epoch + 1
+	receipt := UpgradeReceipt{
+		FromVersion:     cur.Version,
+		ToVersion:       next.Version,
+		FromFingerprint: cur.Fingerprint(),
+		ToFingerprint:   next.Fingerprint(),
+		FrozenBatches:   frozen,
+		Blocked:         blocked,
+		Nodes:           next.NodeIDs(false),
+	}
+	s.topo = next
+	sort.Strings(receipt.FrozenBatches)
+	return receipt, nil
+}
+
+// UpgradeCheckpoint loads a checkpoint, promotes its topology, and atomically
+// rewrites the same path only once the upgraded state is fully valid. If any
+// step fails the on-disk checkpoint is left untouched, so the original file
+// still starts.
+func UpgradeCheckpoint(path string, next topology.Topology) (*Service, UpgradeReceipt, error) {
+	s, err := Reopen(path)
+	if err != nil {
+		return nil, UpgradeReceipt{}, err
+	}
+	receipt, err := s.UpgradeTopology(next)
+	if err != nil {
+		return nil, UpgradeReceipt{}, err
+	}
+	if err := s.Checkpoint(path); err != nil {
+		return nil, UpgradeReceipt{}, err
+	}
+	return s, receipt, nil
+}
+
 func (s *Service) SetNodeOnline(id int, online bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -254,6 +405,8 @@ func (r *Router) handle(q Request) (any, error) {
 			return nil, errors.New("online is required")
 		}
 		return map[string]any{"node": q.Node, "online": *q.Online}, s.SetNodeOnline(q.Node, *q.Online)
+	case "upgrade_topology":
+		return s.upgradeRequest(q)
 	case "inject_move_failure":
 		s.backend.InjectMoveFailure(q.FailureOrdinal, q.FailureMessage)
 		return map[string]any{"ordinal": q.FailureOrdinal}, nil
@@ -274,6 +427,23 @@ func (r *Router) handle(q Request) (any, error) {
 	default:
 		return nil, fmt.Errorf("unknown operation %q", q.Op)
 	}
+}
+
+func (s *Service) upgradeRequest(q Request) (any, error) {
+	if len(q.Topology) == 0 {
+		// Switch the version in place using the topology's own symmetric
+		// distances. The internal primitive takes a target document, so build
+		// one from the current topology: v1 symmetric values become the v2
+		// directional basis (each direction keeps its recorded value).
+		next := s.Topology()
+		next.Version = 2
+		return s.UpgradeTopology(next)
+	}
+	next, err := topology.Decode(q.Topology)
+	if err != nil {
+		return nil, err
+	}
+	return s.UpgradeTopology(next)
 }
 
 func inspect(s *Service, processID string) any {

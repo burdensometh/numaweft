@@ -45,7 +45,11 @@ func Decode(data []byte) (Topology, error) {
 	if err := json.Unmarshal(raw["nodes"], &nodes); err != nil {
 		return Topology{}, fmt.Errorf("decode nodes: %w", err)
 	}
-	out := Topology{Version: 2, Epoch: 1, Nodes: map[int]Node{}, Distances: map[int]map[int]uint32{}}
+	// Preserve the declared source version. A v1 document is still normalized
+	// into the directional in-memory shape (symmetric rows are mirrored), but
+	// the version marker is retained so an upgrade from v1 to v2 can be
+	// distinguished from an already-directional topology.
+	out := Topology{Version: version, Epoch: 1, Nodes: map[int]Node{}, Distances: map[int]map[int]uint32{}}
 	for _, w := range nodes {
 		online := true
 		if w.Online != nil {
@@ -72,13 +76,23 @@ func Decode(data []byte) (Topology, error) {
 			if _, err := fmt.Sscanf(from, "%d", &a); err != nil {
 				return Topology{}, fmt.Errorf("bad node id %q", from)
 			}
+			if _, ok := out.Nodes[a]; !ok {
+				return Topology{}, fmt.Errorf("v1 distance row names unknown node %d", a)
+			}
 			for to, d := range row {
 				var b int
 				if _, err := fmt.Sscanf(to, "%d", &b); err != nil {
 					return Topology{}, fmt.Errorf("bad node id %q", to)
 				}
-				out.Distances[a][b] = d
-				if _, ok := out.Distances[b][a]; !ok {
+				if _, ok := out.Nodes[b]; !ok {
+					return Topology{}, fmt.Errorf("v1 distance %d -> %d names unknown node %d", a, b, b)
+				}
+				// A v1 matrix is symmetric. Fill both directions; the declared
+				// value wins and is never overwritten by a mirrored copy.
+				if _, exists := out.Distances[a][b]; !exists {
+					out.Distances[a][b] = d
+				}
+				if _, exists := out.Distances[b][a]; !exists {
 					out.Distances[b][a] = d
 				}
 			}
@@ -89,6 +103,12 @@ func Decode(data []byte) (Topology, error) {
 			return Topology{}, fmt.Errorf("decode distances: %w", err)
 		}
 		for _, d := range ds {
+			if _, ok := out.Nodes[d.From]; !ok {
+				return Topology{}, fmt.Errorf("distance names unknown node %d", d.From)
+			}
+			if _, ok := out.Nodes[d.To]; !ok {
+				return Topology{}, fmt.Errorf("distance names unknown node %d", d.To)
+			}
 			if out.Distances[d.From] == nil {
 				out.Distances[d.From] = map[int]uint32{}
 			}

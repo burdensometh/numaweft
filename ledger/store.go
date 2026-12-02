@@ -50,6 +50,7 @@ func (s *Store) cloneLocked() *Store {
 	}
 	for k, v := range s.Batches {
 		v.Moves = append([]Move(nil), v.Moves...)
+		v.DistanceBasis = topology.CloneDistances(v.DistanceBasis)
 		o.Batches[k] = v
 	}
 	for k, v := range s.Receipts {
@@ -303,6 +304,7 @@ func (s *Store) PutBatch(b MigrationBatch) error {
 	if b.State == "" {
 		b.State = BatchPlanned
 	}
+	b.Moves = append([]Move(nil), b.Moves...)
 	s.Batches[b.ID] = b
 	s.Generation++
 	return nil
@@ -312,6 +314,7 @@ func (s *Store) Batch(id string) (MigrationBatch, bool) {
 	defer s.mu.RUnlock()
 	b, ok := s.Batches[id]
 	b.Moves = append([]Move(nil), b.Moves...)
+	b.DistanceBasis = topology.CloneDistances(b.DistanceBasis)
 	return b, ok
 }
 func (s *Store) UpdateBatch(b MigrationBatch) error {
@@ -322,7 +325,48 @@ func (s *Store) UpdateBatch(b MigrationBatch) error {
 	}
 	b.UpdatedAt = s.Now().UTC()
 	b.Moves = append([]Move(nil), b.Moves...)
+	b.DistanceBasis = topology.CloneDistances(b.DistanceBasis)
 	s.Batches[b.ID] = b
+	s.Generation++
+	return nil
+}
+
+// AllBatches returns a snapshot copy of every batch, sorted by id. Callers use
+// it to inspect or migrate batches without holding the store lock.
+func (s *Store) AllBatches() []MigrationBatch {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := []MigrationBatch{}
+	for _, b := range s.Batches {
+		b.Moves = append([]Move(nil), b.Moves...)
+		b.DistanceBasis = topology.CloneDistances(b.DistanceBasis)
+		out = append(out, b)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+// ApplyBatchUpdates replaces the given batches in a single atomic step. It is
+// all-or-nothing: if any id is unknown nothing is written, so a failed
+// topology upgrade cannot leave a partially migrated ledger behind.
+func (s *Store) ApplyBatchUpdates(updates map[string]MigrationBatch) error {
+	if len(updates) == 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id := range updates {
+		if _, ok := s.Batches[id]; !ok {
+			return fmt.Errorf("unknown batch %q", id)
+		}
+	}
+	now := s.Now().UTC()
+	for id, b := range updates {
+		b.UpdatedAt = now
+		b.Moves = append([]Move(nil), b.Moves...)
+		b.DistanceBasis = topology.CloneDistances(b.DistanceBasis)
+		s.Batches[id] = b
+	}
 	s.Generation++
 	return nil
 }

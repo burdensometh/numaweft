@@ -108,23 +108,31 @@ type Move struct {
 }
 
 type MigrationBatch struct {
-	ID               string     `json:"id"`
-	ProcessID        string     `json:"process_id"`
-	TopologyEpoch    uint64     `json:"topology_epoch"`
-	PolicyGeneration uint64     `json:"policy_generation"`
-	Moves            []Move     `json:"moves"`
-	Cursor           int        `json:"cursor"`
-	State            BatchState `json:"state"`
-	MovedBytes       uint64     `json:"moved_bytes"`
-	BlockedBytes     uint64     `json:"blocked_bytes"`
-	CreatedAt        time.Time  `json:"created_at"`
-	UpdatedAt        time.Time  `json:"updated_at"`
+	ID               string `json:"id"`
+	ProcessID        string `json:"process_id"`
+	TopologyEpoch    uint64 `json:"topology_epoch"`
+	PolicyGeneration uint64 `json:"policy_generation"`
+	// DistanceVersion and DistanceBasis freeze the distance model a batch was
+	// planned under. A batch planned on a v1 (symmetric) topology keeps that
+	// basis across an upgrade to v2, so already-planned moves continue to be
+	// evaluated against the distances that produced them. Newly planned
+	// batches record the current directional basis instead.
+	DistanceVersion int                    `json:"distance_version,omitempty"`
+	DistanceBasis   map[int]map[int]uint32 `json:"distance_basis,omitempty"`
+	Moves           []Move                 `json:"moves"`
+	Cursor          int                    `json:"cursor"`
+	State           BatchState             `json:"state"`
+	MovedBytes      uint64                 `json:"moved_bytes"`
+	BlockedBytes    uint64                 `json:"blocked_bytes"`
+	CreatedAt       time.Time              `json:"created_at"`
+	UpdatedAt       time.Time              `json:"updated_at"`
 }
 
 type ChargeKey struct {
 	Node int               `json:"node"`
 	Kind topology.PageKind `json:"kind"`
 }
+
 type Usage struct {
 	Used     uint64 `json:"used"`
 	Reserved uint64 `json:"reserved"`

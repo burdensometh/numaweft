@@ -173,6 +173,70 @@ func (t *Topology) Replace(next Topology, expectedEpoch uint64) error {
 	return nil
 }
 
+// UpgradeResult describes the outcome of promoting a symmetric topology to the
+// directional distance model.
+type UpgradeResult struct {
+	NodeIDs       []int   `json:"node_ids"`
+	DistanceCount int     `json:"distance_count"`
+	Blocked       []Block `json:"blocked,omitempty"`
+}
+
+// Block is a batch item that cannot proceed because an upgrade made its
+// target or source meaningless. A blocked item is reported, never guessed.
+type Block struct {
+	Node    int    `json:"node,omitempty"`
+	Peer    int    `json:"peer,omitempty"`
+	BatchID string `json:"batch_id,omitempty"`
+	Move    int    `json:"move,omitempty"`
+	Reason  string `json:"reason"`
+}
+
+// UpgradeDirectional converts a symmetric (v1-style) topology into the
+// directional v2 model and verifies the result against the query set callers
+// already depend on. It does not invent distances: every directional entry is
+// derived from the legacy symmetric value, and every declared node keeps a
+// complete row. If the result does not validate it is refused and the current
+// topology is left untouched.
+func (t *Topology) UpgradeDirectional(expectedEpoch uint64) (UpgradeResult, error) {
+	if t.Epoch != expectedEpoch {
+		return UpgradeResult{}, fmt.Errorf("topology epoch conflict: current=%d expected=%d", t.Epoch, expectedEpoch)
+	}
+	if !t.Symmetric() {
+		return UpgradeResult{}, errors.New("topology already carries directional distances")
+	}
+	next := t.Clone()
+	next.Version = 2
+	// Normalize every declared pair to the symmetric value. Missing pairs are
+	// resolved only from an existing mirror; a pair that neither direction
+	// describes aborts the upgrade rather than being guessed.
+	ids := t.NodeIDs(false)
+	for _, a := range ids {
+		if next.Distances[a] == nil {
+			next.Distances[a] = map[int]uint32{}
+		}
+		for _, b := range ids {
+			if _, ok := next.Distances[a][b]; ok {
+				continue
+			}
+			if d, ok := next.Distances[b][a]; ok {
+				next.Distances[a][b] = d
+				continue
+			}
+			return UpgradeResult{}, fmt.Errorf("no distance recorded for %d -> %d; refusing to guess", a, b)
+		}
+	}
+	if err := next.Validate(); err != nil {
+		return UpgradeResult{}, err
+	}
+	next.Epoch = t.Epoch + 1
+	*t = next
+	out := UpgradeResult{NodeIDs: ids}
+	for _, a := range ids {
+		out.DistanceCount += len(t.Distances[a])
+	}
+	return out, nil
+}
+
 func (t Topology) ValidateCPUSet(cpus []int, allowedNodes []int) error {
 	if len(cpus) == 0 {
 		return nil

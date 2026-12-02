@@ -57,3 +57,59 @@ func TestRejectDuplicateCPU(t *testing.T) {
 		t.Fatal("expected duplicate cpu error")
 	}
 }
+
+func TestUpgradeDirectionalPreservesSymmetry(t *testing.T) {
+	top := symmetricTopology(t)
+	top.Version = 1
+	res, err := top.UpgradeDirectional(top.Epoch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if top.Version != 2 || res.DistanceCount != 4 {
+		t.Fatalf("version=%d count=%d", top.Version, res.DistanceCount)
+	}
+	// Every direction keeps the value recorded before the upgrade.
+	if d, _ := top.Distance(1, 0); d != 20 {
+		t.Fatalf("1->0=%d", d)
+	}
+	if d, _ := top.Distance(0, 1); d != 20 {
+		t.Fatalf("0->1=%d", d)
+	}
+}
+
+func TestUpgradeRefusesToGuessMissingDistance(t *testing.T) {
+	top := symmetricTopology(t)
+	top.Version = 1
+	// Remove both directions of 0 <-> 1 so neither side can supply the value.
+	delete(top.Distances[0], 1)
+	delete(top.Distances[1], 0)
+	if _, err := top.UpgradeDirectional(top.Epoch); err == nil {
+		t.Fatal("expected refusal to guess a missing distance")
+	}
+	// The failed upgrade must not have mutated the topology.
+	if top.Version != 1 {
+		t.Fatalf("version changed to %d", top.Version)
+	}
+}
+
+func TestUpgradeEpochConflict(t *testing.T) {
+	top := symmetricTopology(t)
+	top.Version = 1
+	if _, err := top.UpgradeDirectional(top.Epoch + 1); err == nil {
+		t.Fatal("expected epoch conflict")
+	}
+}
+
+func symmetricTopology(t *testing.T) topology.Topology {
+	t.Helper()
+	nodes := []topology.Node{
+		{ID: 0, CPUs: []int{0, 1}, Tier: "dram", Online: true, Capacity: map[topology.PageKind]uint64{topology.Base: 64 << 10, topology.Huge: 8 << 20}, PageSize: map[topology.PageKind]uint64{topology.Base: 4096, topology.Huge: 2 << 20}},
+		{ID: 1, CPUs: []int{2, 3}, Tier: "dram", Online: true, Capacity: map[topology.PageKind]uint64{topology.Base: 64 << 10, topology.Huge: 8 << 20}, PageSize: map[topology.PageKind]uint64{topology.Base: 4096, topology.Huge: 2 << 20}},
+	}
+	d := map[int]map[int]uint32{0: {0: 10, 1: 20}, 1: {0: 20, 1: 10}}
+	top, err := topology.New(nodes, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return top
+}

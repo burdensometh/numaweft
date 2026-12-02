@@ -93,6 +93,11 @@ func (t Topology) Validate() error {
 		return errors.New("topology has no nodes")
 	}
 	cpuOwner := map[int]int{}
+	for key := range t.Distances {
+		if _, ok := t.Nodes[key]; !ok {
+			return fmt.Errorf("distance row names unknown node %d", key)
+		}
+	}
 	for id, n := range t.Nodes {
 		if id != n.ID {
 			return fmt.Errorf("node key %d differs from node id %d", id, n.ID)
@@ -122,6 +127,11 @@ func (t Topology) Validate() error {
 		row, ok := t.Distances[id]
 		if !ok {
 			return fmt.Errorf("missing distance row for node %d", id)
+		}
+		for peer := range row {
+			if _, ok := t.Nodes[peer]; !ok {
+				return fmt.Errorf("distance %d -> %d names unknown node %d", id, peer, peer)
+			}
 		}
 		for peer := range t.Nodes {
 			d, ok := row[peer]
@@ -157,6 +167,65 @@ func (t Topology) Distance(from, to int) (uint32, bool) {
 	}
 	d, ok := row[to]
 	return d, ok
+}
+
+// Directional reports whether this topology declares the v2 directional
+// distance model. A v1 topology carries only a symmetric matrix.
+func (t Topology) Directional() bool {
+	return t.Version >= 2
+}
+
+// Symmetric reports whether every distance has an equal reverse. Legacy v1
+// topologies are symmetric by definition; a v2 topology that still decodes
+// symmetric is also treated as carrying the original (non-directional) basis.
+func (t Topology) Symmetric() bool {
+	for a, row := range t.Distances {
+		for b, d := range row {
+			if reverse, ok := t.Distances[b][a]; !ok || reverse != d {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// HasNode reports whether id names a declared node. Callers use it to refuse to
+// invent distances or placements for nodes an older format did not describe.
+func (t Topology) HasNode(id int) bool {
+	_, ok := t.Nodes[id]
+	return ok
+}
+
+// MissingNodes returns the ids that this topology does not describe, sorted.
+// An unknown id is never guessed at; callers surface it as an explicit error.
+func (t Topology) MissingNodes(ids []int) []int {
+	out := []int{}
+	seen := map[int]bool{}
+	for _, id := range ids {
+		if !t.HasNode(id) && !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	sort.Ints(out)
+	return out
+}
+
+// CloneDistances returns a deep copy of a distance map so that a recorded
+// distance basis cannot be mutated when the live topology is upgraded.
+func CloneDistances(in map[int]map[int]uint32) map[int]map[int]uint32 {
+	if in == nil {
+		return nil
+	}
+	out := make(map[int]map[int]uint32, len(in))
+	for a, row := range in {
+		cp := make(map[int]uint32, len(row))
+		for b, d := range row {
+			cp[b] = d
+		}
+		out[a] = cp
+	}
+	return out
 }
 
 func (t Topology) CPUNode(cpu int) (int, bool) {

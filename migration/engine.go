@@ -91,7 +91,18 @@ func (e *Engine) Plan(r PlanRequest) (PlanReceipt, error) {
 		}
 	}
 	receipt := PlanReceipt{}
-	b := ledger.MigrationBatch{ID: r.BatchID, ProcessID: r.ProcessID, TopologyEpoch: t.Epoch, PolicyGeneration: p.PolicyGeneration, State: ledger.BatchPlanned}
+	b := ledger.MigrationBatch{
+		ID:               r.BatchID,
+		ProcessID:        r.ProcessID,
+		TopologyEpoch:    t.Epoch,
+		PolicyGeneration: p.PolicyGeneration,
+		State:            ledger.BatchPlanned,
+		// Freeze the distance model this batch was planned under. A later
+		// topology upgrade (for example v1 symmetric -> v2 directional) must
+		// not retroactively re-evaluate moves that were already chosen.
+		DistanceVersion: t.Version,
+		DistanceBasis:   topology.CloneDistances(t.Distances),
+	}
 	for _, page := range pages {
 		receipt.Considered++
 		if page.Hotness < r.MinimumHotness && !r.IncludeCold {
@@ -169,6 +180,13 @@ func (e *Engine) Run(r RunRequest) (RunReceipt, error) {
 	if limit <= 0 {
 		limit = len(b.Moves)
 	}
+	// Legacy batches (planned before a distance basis was recorded) adopt the
+	// current topology's basis so their remaining moves stay on the same model
+	// they were planned under until an explicit upgrade freezes one.
+	basis := b.DistanceBasis
+	if basis == nil {
+		basis = topology.CloneDistances(t.Distances)
+	}
 	out := RunReceipt{}
 	for i := 0; i < len(b.Moves) && out.Attempted < limit; i++ {
 		m := b.Moves[i]
@@ -190,9 +208,22 @@ func (e *Engine) Run(r RunRequest) (RunReceipt, error) {
 			out.Blocked++
 			continue
 		}
+		// The target must be a declared, online, allowed node. A node that the
+		// current topology cannot describe is never guessed at: the move is
+		// explicitly blocked rather than sent to a fabricated distance.
 		node, exists := t.Nodes[m.To]
 		if !exists || !node.Online || !ledger.ContainsInt(p.AllowedNodes, m.To) {
 			_ = e.Ledger.MarkMoveError(b.ID, i, "target node unavailable", true)
+			out.Blocked++
+			continue
+		}
+		if _, ok := basis[m.From]; !ok {
+			_ = e.Ledger.MarkMoveError(b.ID, i, "source node not described by batch distance basis", true)
+			out.Blocked++
+			continue
+		}
+		if _, ok := basis[m.From][m.To]; !ok {
+			_ = e.Ledger.MarkMoveError(b.ID, i, "target node not described by batch distance basis", true)
 			out.Blocked++
 			continue
 		}
