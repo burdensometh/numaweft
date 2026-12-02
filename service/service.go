@@ -11,6 +11,7 @@ import (
 	"numaweft/ledger"
 	"numaweft/migration"
 	"numaweft/placement"
+	"numaweft/rebind"
 	"numaweft/residency"
 	"numaweft/topology"
 	"numaweft/verify"
@@ -23,6 +24,7 @@ type Service struct {
 	backend  *residency.Synthetic
 	placer   *placement.Engine
 	migrator *migration.Engine
+	rebinder *rebind.Manager
 }
 
 func New(t topology.Topology) (*Service, error) {
@@ -36,6 +38,7 @@ func New(t topology.Topology) (*Service, error) {
 func (s *Service) wire() {
 	s.placer = placement.New(s.Topology, s.ledger, s.backend)
 	s.migrator = migration.New(s.Topology, s.ledger, s.backend)
+	s.rebinder = rebind.New(s.Topology, s.ledger, s.backend)
 }
 func (s *Service) Topology() topology.Topology {
 	s.mu.RLock()
@@ -118,6 +121,28 @@ func (s *Service) SetNodeOnline(id int, online bool) error {
 	defer s.mu.Unlock()
 	return s.topo.SetOnline(id, online)
 }
+
+// BeginRebind previews an allowed-node tightening without changing the
+// process policy. The returned transaction must be committed or cancelled.
+func (s *Service) BeginRebind(r rebind.BeginRequest) (rebind.BeginReceipt, error) {
+	return s.rebinder.Begin(r)
+}
+
+// CommitRebind moves all movable pages of a preview and only then publishes
+// the new policy generation. It is safe to retry; moves are idempotent.
+func (s *Service) CommitRebind(r rebind.CommitRequest) (rebind.CommitReceipt, error) {
+	return s.rebinder.Commit(r)
+}
+
+// CancelRebind abandons an open rebind transaction.
+func (s *Service) CancelRebind(transactionID string) (rebind.CancelReceipt, error) {
+	return s.rebinder.Cancel(transactionID)
+}
+
+// RebindTransaction returns a stored rebind transaction by id.
+func (s *Service) RebindTransaction(transactionID string) (ledger.RebindTransaction, bool) {
+	return s.ledger.Rebind(transactionID)
+}
 func (s *Service) Checkpoint(path string) error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -141,6 +166,8 @@ type Request struct {
 	Allocation     *placement.Request     `json:"allocation,omitempty"`
 	Plan           *migration.PlanRequest `json:"plan,omitempty"`
 	Run            *migration.RunRequest  `json:"run,omitempty"`
+	Rebind         *rebind.BeginRequest   `json:"rebind_request,omitempty"`
+	TransactionID  string                 `json:"transaction_id,omitempty"`
 	ProcessID      string                 `json:"process_id,omitempty"`
 	AllowedNodes   []int                  `json:"allowed_nodes,omitempty"`
 	BatchID        string                 `json:"batch_id,omitempty"`
@@ -245,6 +272,30 @@ func (r *Router) handle(q Request) (any, error) {
 		return s.RunMigration(*q.Run)
 	case "rebind":
 		return s.Rebind(q.ProcessID, q.AllowedNodes, q.BatchID)
+	case "rebind_begin":
+		if q.Rebind == nil {
+			return nil, errors.New("rebind_request is required")
+		}
+		return s.BeginRebind(*q.Rebind)
+	case "rebind_commit":
+		if q.TransactionID == "" {
+			return nil, errors.New("transaction_id is required")
+		}
+		return s.CommitRebind(rebind.CommitRequest{TransactionID: q.TransactionID})
+	case "rebind_cancel":
+		if q.TransactionID == "" {
+			return nil, errors.New("transaction_id is required")
+		}
+		return s.CancelRebind(q.TransactionID)
+	case "rebind_status":
+		if q.TransactionID == "" {
+			return nil, errors.New("transaction_id is required")
+		}
+		txn, ok := s.RebindTransaction(q.TransactionID)
+		if !ok {
+			return nil, fmt.Errorf("unknown rebind transaction %q", q.TransactionID)
+		}
+		return txn, nil
 	case "verify":
 		return s.Verify(q.ProcessID), nil
 	case "inspect":
@@ -281,5 +332,11 @@ func inspect(s *Service, processID string) any {
 	observed := s.backend.Observe(processID)
 	sort.Slice(pages, func(i, j int) bool { return pages[i].ID.String() < pages[j].ID.String() })
 	p, _ := s.ledger.Process(processID)
-	return map[string]any{"process": p, "pages": pages, "residency": observed, "topology_epoch": s.Topology().Epoch, "ledger_generation": s.ledger.Generation}
+	rebinds := []ledger.RebindTransaction{}
+	for _, txn := range s.ledger.AllRebindTransactions() {
+		if processID == "" || txn.ProcessID == processID {
+			rebinds = append(rebinds, txn)
+		}
+	}
+	return map[string]any{"process": p, "pages": pages, "residency": observed, "rebind_transactions": rebinds, "topology_epoch": s.Topology().Epoch, "ledger_generation": s.ledger.Generation}
 }

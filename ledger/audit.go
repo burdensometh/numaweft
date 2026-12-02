@@ -21,6 +21,7 @@ type Audit struct {
 	ProcessBytes        map[string]uint64   `json:"process_bytes"`
 	ProcessCharges      map[string]uint64   `json:"process_charges"`
 	IncompleteBatches   []string            `json:"incomplete_batches"`
+	OpenRebinds         []string            `json:"open_rebinds"`
 	ExpiredReservations []string            `json:"expired_reservations"`
 }
 
@@ -103,7 +104,48 @@ func (s *Store) Audit(t topology.Topology) Audit {
 			a.IncompleteBatches = append(a.IncompleteBatches, id)
 		}
 	}
+	for id, txn := range s.RebindTransactions {
+		if _, ok := s.Processes[txn.ProcessID]; !ok {
+			a.Issues = append(a.Issues, InvariantIssue{Code: "rebind-owner", Entity: id, Message: "rebind process does not exist"})
+		}
+		if len(txn.TargetNodes) == 0 {
+			a.Issues = append(a.Issues, InvariantIssue{Code: "rebind-targets", Entity: id, Message: "rebind transaction has no target nodes"})
+		}
+		var planned, moved uint64
+		for i, mv := range txn.Moves {
+			planned += mv.Bytes
+			page, ok := s.Pages[mv.Page.String()]
+			if !ok {
+				a.Issues = append(a.Issues, InvariantIssue{Code: "rebind-page", Entity: fmt.Sprintf("%s/%d", id, i), Message: "rebind move references a missing page"})
+				continue
+			}
+			if mv.Status == "done" {
+				moved += mv.Bytes
+				if page.Node != mv.To {
+					a.Issues = append(a.Issues, InvariantIssue{Code: "rebind-commit", Entity: fmt.Sprintf("%s/%d", id, i), Message: "done rebind move is not reflected by the page"})
+				}
+			} else if page.Node != mv.From {
+				a.Issues = append(a.Issues, InvariantIssue{Code: "rebind-drift", Entity: fmt.Sprintf("%s/%d", id, i), Message: "open rebind move source no longer matches the page"})
+			}
+		}
+		if planned != txn.MovableBytes {
+			a.Issues = append(a.Issues, InvariantIssue{Code: "rebind-bytes", Entity: id, Message: fmt.Sprintf("planned move bytes %d differ from movable bytes %d", planned, txn.MovableBytes), Repairable: true})
+		}
+		if moved != txn.MovedBytes {
+			a.Issues = append(a.Issues, InvariantIssue{Code: "rebind-moved-bytes", Entity: id, Message: fmt.Sprintf("done move bytes %d differ from transaction total %d", moved, txn.MovedBytes), Repairable: true})
+		}
+		if txn.State == RebindCommitted {
+			process, ok := s.Processes[txn.ProcessID]
+			if ok && !containsNodes(process.AllowedNodes, txn.TargetNodes) {
+				a.Issues = append(a.Issues, InvariantIssue{Code: "rebind-policy", Entity: id, Message: "committed rebind target set was not published to the process policy"})
+			}
+		}
+		if txn.State == RebindOpen {
+			a.OpenRebinds = append(a.OpenRebinds, id)
+		}
+	}
 	sort.Strings(a.IncompleteBatches)
+	sort.Strings(a.OpenRebinds)
 	sort.Strings(a.ExpiredReservations)
 	sort.Slice(a.Issues, func(i, j int) bool {
 		if a.Issues[i].Code != a.Issues[j].Code {
@@ -112,6 +154,18 @@ func (s *Store) Audit(t topology.Topology) Audit {
 		return a.Issues[i].Entity < a.Issues[j].Entity
 	})
 	return a
+}
+
+func containsNodes(set, want []int) bool {
+	if len(set) != len(want) {
+		return false
+	}
+	for _, v := range want {
+		if !ContainsInt(set, v) {
+			return false
+		}
+	}
+	return true
 }
 
 type BillingRow struct {

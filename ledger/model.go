@@ -97,6 +97,67 @@ const (
 	BatchFailed    BatchState = "failed"
 )
 
+type RebindState string
+
+const (
+	RebindOpen      RebindState = "open"
+	RebindCommitted RebindState = "committed"
+	RebindCancelled RebindState = "cancelled"
+)
+
+const (
+	RebindReasonPinned     = "pinned"
+	RebindReasonNoCapacity = "no-capacity"
+)
+
+// RebindMove is one planned page move owned by a rebind transaction.
+type RebindMove struct {
+	Page   PageID            `json:"page"`
+	From   int               `json:"from"`
+	To     int               `json:"to"`
+	Kind   topology.PageKind `json:"kind"`
+	Bytes  uint64            `json:"bytes"`
+	Status string            `json:"status"`
+	Error  string            `json:"error,omitempty"`
+}
+
+// RebindException records a page that the rebind cannot move: pinned pages
+// stay as explicit policy exceptions, no-capacity pages block commit until
+// the deficit is resolved.
+type RebindException struct {
+	Page   PageID            `json:"page"`
+	Node   int               `json:"node"`
+	Kind   topology.PageKind `json:"kind"`
+	Bytes  uint64            `json:"bytes"`
+	Reason string            `json:"reason"`
+}
+
+// RebindTransaction is a preview/commit/cancel transaction for tightening a
+// process allowed-node set. The process policy is not touched while the
+// transaction stays open; the new policy generation is published only after
+// every movable page has reached a target node.
+type RebindTransaction struct {
+	ID                  string            `json:"id"`
+	ProcessID           string            `json:"process_id"`
+	TargetNodes         []int             `json:"target_nodes"`
+	State               RebindState       `json:"state"`
+	PolicyGeneration    uint64            `json:"policy_generation"`
+	PublishedGeneration uint64            `json:"published_generation"`
+	TopologyEpoch       uint64            `json:"topology_epoch"`
+	Moves               []RebindMove      `json:"moves"`
+	Exceptions          []RebindException `json:"exceptions"`
+	MovableBytes        uint64            `json:"movable_bytes"`
+	PinnedBytes         uint64            `json:"pinned_bytes"`
+	NoCapacityBytes     uint64            `json:"no_capacity_bytes"`
+	AlreadyPlacedBytes  uint64            `json:"already_placed_bytes"`
+	AlreadyPlacedCount  int               `json:"already_placed_count"`
+	MovedBytes          uint64            `json:"moved_bytes"`
+	Reason              string            `json:"reason,omitempty"`
+	CreatedAt           time.Time         `json:"created_at"`
+	UpdatedAt           time.Time         `json:"updated_at"`
+	CommittedAt         time.Time         `json:"committed_at,omitempty"`
+}
+
 type Move struct {
 	Page    PageID `json:"page"`
 	From    int    `json:"from"`

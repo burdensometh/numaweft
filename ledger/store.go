@@ -13,19 +13,20 @@ import (
 var ErrConflict = errors.New("ledger generation conflict")
 
 type Store struct {
-	mu           sync.RWMutex
-	Generation   uint64                    `json:"generation"`
-	Processes    map[string]Process        `json:"processes"`
-	Mappings     map[string]Mapping        `json:"mappings"`
-	Pages        map[string]Page           `json:"pages"`
-	Reservations map[string]Reservation    `json:"reservations"`
-	Batches      map[string]MigrationBatch `json:"batches"`
-	Receipts     map[string][]byte         `json:"receipts"`
-	Now          func() time.Time          `json:"-"`
+	mu                 sync.RWMutex
+	Generation         uint64                       `json:"generation"`
+	Processes          map[string]Process           `json:"processes"`
+	Mappings           map[string]Mapping           `json:"mappings"`
+	Pages              map[string]Page              `json:"pages"`
+	Reservations       map[string]Reservation       `json:"reservations"`
+	Batches            map[string]MigrationBatch    `json:"batches"`
+	RebindTransactions map[string]RebindTransaction `json:"-"`
+	Receipts           map[string][]byte            `json:"receipts"`
+	Now                func() time.Time             `json:"-"`
 }
 
 func New() *Store {
-	return &Store{Generation: 1, Processes: map[string]Process{}, Mappings: map[string]Mapping{}, Pages: map[string]Page{}, Reservations: map[string]Reservation{}, Batches: map[string]MigrationBatch{}, Receipts: map[string][]byte{}, Now: time.Now}
+	return &Store{Generation: 1, Processes: map[string]Process{}, Mappings: map[string]Mapping{}, Pages: map[string]Page{}, Reservations: map[string]Reservation{}, Batches: map[string]MigrationBatch{}, RebindTransactions: map[string]RebindTransaction{}, Receipts: map[string][]byte{}, Now: time.Now}
 }
 
 func (s *Store) Clone() *Store { s.mu.RLock(); defer s.mu.RUnlock(); return s.cloneLocked() }
@@ -51,6 +52,12 @@ func (s *Store) cloneLocked() *Store {
 	for k, v := range s.Batches {
 		v.Moves = append([]Move(nil), v.Moves...)
 		o.Batches[k] = v
+	}
+	for k, v := range s.RebindTransactions {
+		v.TargetNodes = append([]int(nil), v.TargetNodes...)
+		v.Moves = append([]RebindMove(nil), v.Moves...)
+		v.Exceptions = append([]RebindException(nil), v.Exceptions...)
+		o.RebindTransactions[k] = v
 	}
 	for k, v := range s.Receipts {
 		o.Receipts[k] = append([]byte(nil), v...)
@@ -101,11 +108,18 @@ func (s *Store) SetAllowedNodes(id string, nodes []int) (Process, error) {
 	if len(nodes) == 0 {
 		return p, errors.New("allowed nodes cannot be empty")
 	}
+	if txn, ok := s.openRebindLocked(id); ok {
+		return p, fmt.Errorf("process %q has open rebind transaction %q; commit or cancel it first", id, txn.ID)
+	}
+	return s.setAllowedNodesLocked(p, nodes)
+}
+
+func (s *Store) setAllowedNodesLocked(p Process, nodes []int) (Process, error) {
 	p.AllowedNodes = uniqueSorted(nodes)
 	p.PolicyGeneration++
 	p.StrandedBytes = 0
 	for _, page := range s.Pages {
-		if page.ID.ProcessID == id && !ContainsInt(p.AllowedNodes, page.Node) && page.Pinned {
+		if page.ID.ProcessID == p.ID && !ContainsInt(p.AllowedNodes, page.Node) && page.Pinned {
 			p.StrandedBytes += page.Bytes
 		}
 	}
@@ -114,9 +128,193 @@ func (s *Store) SetAllowedNodes(id string, nodes []int) (Process, error) {
 	} else {
 		p.State = ProcessActive
 	}
-	s.Processes[id] = p
+	s.Processes[p.ID] = p
 	s.Generation++
 	return p, nil
+}
+
+// PublishRebindPolicy publishes the target node set of a committed rebind
+// transaction in one generation check-and-set. It is the only path that may
+// change the policy while a rebind transaction exists.
+func (s *Store) PublishRebindPolicy(txnID string) (Process, RebindTransaction, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	txn, ok := s.RebindTransactions[txnID]
+	if !ok {
+		return Process{}, txn, fmt.Errorf("unknown rebind transaction %q", txnID)
+	}
+	p, ok := s.Processes[txn.ProcessID]
+	if !ok {
+		return p, txn, fmt.Errorf("process %q no longer exists", txn.ProcessID)
+	}
+	if p.PolicyGeneration != txn.PolicyGeneration {
+		return p, txn, fmt.Errorf("%w: process policy changed from generation %d to %d; rebind %q must be replayed", ErrConflict, txn.PolicyGeneration, p.PolicyGeneration, txnID)
+	}
+	if sameInts(p.AllowedNodes, txn.TargetNodes) {
+		// No actual policy change; do not burn a generation.
+		return p, txn, nil
+	}
+	updated, err := s.setAllowedNodesLocked(p, txn.TargetNodes)
+	if err != nil {
+		return p, txn, err
+	}
+	txn.PublishedGeneration = updated.PolicyGeneration
+	txn.UpdatedAt = s.Now().UTC()
+	s.RebindTransactions[txnID] = txn
+	return updated, txn, nil
+}
+
+func (s *Store) openRebindLocked(processID string) (RebindTransaction, bool) {
+	for _, txn := range s.RebindTransactions {
+		if txn.ProcessID == processID && txn.State == RebindOpen {
+			return txn, true
+		}
+	}
+	return RebindTransaction{}, false
+}
+
+// OpenRebindTransaction returns the currently open transaction for a process, if any.
+func (s *Store) OpenRebindTransaction(processID string) (RebindTransaction, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.openRebindLocked(processID)
+}
+
+// PutRebindTransaction stores a freshly planned rebind transaction, refusing
+// duplicate ids and a second open transaction for the same process.
+func (s *Store) PutRebindTransaction(txn RebindTransaction) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if txn.ID == "" {
+		return errors.New("rebind transaction id required")
+	}
+	if _, ok := s.RebindTransactions[txn.ID]; ok {
+		return fmt.Errorf("rebind transaction %q already exists", txn.ID)
+	}
+	if other, ok := s.openRebindLocked(txn.ProcessID); ok {
+		return fmt.Errorf("process %q already has open rebind transaction %q", txn.ProcessID, other.ID)
+	}
+	now := s.Now().UTC()
+	txn.CreatedAt = now
+	txn.UpdatedAt = now
+	if txn.State == "" {
+		txn.State = RebindOpen
+	}
+	s.RebindTransactions[txn.ID] = txn
+	s.Generation++
+	return nil
+}
+
+func (s *Store) Rebind(id string) (RebindTransaction, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	txn, ok := s.RebindTransactions[id]
+	txn.TargetNodes = append([]int(nil), txn.TargetNodes...)
+	txn.Moves = append([]RebindMove(nil), txn.Moves...)
+	txn.Exceptions = append([]RebindException(nil), txn.Exceptions...)
+	return txn, ok
+}
+
+func (s *Store) UpdateRebind(txn RebindTransaction) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.RebindTransactions[txn.ID]; !ok {
+		return fmt.Errorf("unknown rebind transaction %q", txn.ID)
+	}
+	txn.UpdatedAt = s.Now().UTC()
+	txn.TargetNodes = append([]int(nil), txn.TargetNodes...)
+	txn.Moves = append([]RebindMove(nil), txn.Moves...)
+	txn.Exceptions = append([]RebindException(nil), txn.Exceptions...)
+	s.RebindTransactions[txn.ID] = txn
+	s.Generation++
+	return nil
+}
+
+// CommitRebindMove applies one move of an open rebind transaction. Done moves
+// are idempotent: a repeated call reports success without touching the page
+// or byte counters again.
+func (s *Store) CommitRebindMove(txnID string, index int, expected PageID, to int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	txn, ok := s.RebindTransactions[txnID]
+	if !ok {
+		return fmt.Errorf("unknown rebind transaction %q", txnID)
+	}
+	if txn.State != RebindOpen {
+		return fmt.Errorf("rebind transaction %q is %s", txnID, txn.State)
+	}
+	if index < 0 || index >= len(txn.Moves) {
+		return fmt.Errorf("move index %d out of range", index)
+	}
+	m := txn.Moves[index]
+	if m.Page != expected {
+		return ErrConflict
+	}
+	if m.Status == "done" {
+		return nil
+	}
+	page, ok := s.Pages[expected.String()]
+	if !ok || page.ID.Generation != expected.Generation || page.Node != m.From {
+		return ErrConflict
+	}
+	page.Node = to
+	page.LastBatch = "rebind/" + txnID
+	page.UpdatedAt = s.Now().UTC()
+	s.Pages[expected.String()] = page
+	m.Status = "done"
+	m.Error = ""
+	txn.Moves[index] = m
+	txn.MovedBytes += m.Bytes
+	s.RebindTransactions[txnID] = txn
+	s.Generation++
+	return nil
+}
+
+// MarkRebindMoveError records a failed attempt without mutating any page.
+func (s *Store) MarkRebindMoveError(txnID string, index int, msg string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	txn, ok := s.RebindTransactions[txnID]
+	if !ok {
+		return fmt.Errorf("unknown rebind transaction %q", txnID)
+	}
+	if index < 0 || index >= len(txn.Moves) {
+		return errors.New("move index out of range")
+	}
+	m := txn.Moves[index]
+	m.Status = "retry"
+	m.Error = msg
+	txn.Moves[index] = m
+	s.RebindTransactions[txnID] = txn
+	s.Generation++
+	return nil
+}
+
+// AllRebindTransactions lists all persisted rebind transactions in id order.
+func (s *Store) AllRebindTransactions() []RebindTransaction {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]RebindTransaction, 0, len(s.RebindTransactions))
+	for _, txn := range s.RebindTransactions {
+		txn.TargetNodes = append([]int(nil), txn.TargetNodes...)
+		txn.Moves = append([]RebindMove(nil), txn.Moves...)
+		txn.Exceptions = append([]RebindException(nil), txn.Exceptions...)
+		out = append(out, txn)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+func sameInts(a, b []int) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Store) SetPinned(id PageID, pinned bool) error {
