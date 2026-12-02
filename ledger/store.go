@@ -15,9 +15,11 @@ var ErrConflict = errors.New("ledger generation conflict")
 type Store struct {
 	mu           sync.RWMutex
 	Generation   uint64                    `json:"generation"`
+	NextGen      uint64                    `json:"next_generation,omitempty"`
 	Processes    map[string]Process        `json:"processes"`
 	Mappings     map[string]Mapping        `json:"mappings"`
 	Pages        map[string]Page           `json:"pages"`
+	Groups       map[string]Group          `json:"groups"`
 	Reservations map[string]Reservation    `json:"reservations"`
 	Batches      map[string]MigrationBatch `json:"batches"`
 	Receipts     map[string][]byte         `json:"receipts"`
@@ -25,7 +27,19 @@ type Store struct {
 }
 
 func New() *Store {
-	return &Store{Generation: 1, Processes: map[string]Process{}, Mappings: map[string]Mapping{}, Pages: map[string]Page{}, Reservations: map[string]Reservation{}, Batches: map[string]MigrationBatch{}, Receipts: map[string][]byte{}, Now: time.Now}
+	return &Store{Generation: 1, NextGen: 1, Processes: map[string]Process{}, Mappings: map[string]Mapping{}, Pages: map[string]Page{}, Groups: map[string]Group{}, Reservations: map[string]Reservation{}, Batches: map[string]MigrationBatch{}, Receipts: map[string][]byte{}, Now: time.Now}
+}
+
+// newGenerationLocked returns a page generation that has never been used by
+// this ledger. Replacement identities (a huge page or a demoted base page) must
+// not reuse an earlier generation, otherwise an old migration plan could match
+// a page it was never meant to touch.
+func (s *Store) newGenerationLocked() uint64 {
+	if s.NextGen <= s.Generation {
+		s.NextGen = s.Generation
+	}
+	s.NextGen++
+	return s.NextGen
 }
 
 func (s *Store) Clone() *Store { s.mu.RLock(); defer s.mu.RUnlock(); return s.cloneLocked() }
@@ -44,6 +58,9 @@ func (s *Store) cloneLocked() *Store {
 	}
 	for k, v := range s.Pages {
 		o.Pages[k] = v
+	}
+	for k, v := range s.Groups {
+		o.Groups[k] = v.Clone()
 	}
 	for k, v := range s.Reservations {
 		o.Reservations[k] = v
@@ -238,6 +255,292 @@ func (s *Store) Page(id PageID) (Page, bool) {
 	p, ok := s.Pages[id.String()]
 	return p, ok
 }
+
+// Mapping returns the mapping record for an id.
+func (s *Store) Mapping(id string) (Mapping, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	m, ok := s.Mappings[id]
+	return m, ok
+}
+
+// Group returns the promotion record for a group id.
+func (s *Store) Group(id string) (Group, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	g, ok := s.Groups[id]
+	return g.Clone(), ok
+}
+
+// GroupsForProcess returns every live promotion group of a process in a stable
+// order (mapping id, then start index).
+func (s *Store) GroupsForProcess(processID string) []Group {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := []Group{}
+	for _, g := range s.Groups {
+		if processID == "" || g.ProcessID == processID {
+			out = append(out, g.Clone())
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].MappingID != out[j].MappingID {
+			return out[i].MappingID < out[j].MappingID
+		}
+		return out[i].Start < out[j].Start
+	})
+	return out
+}
+
+func (s *Store) AllGroups() []Group { return s.GroupsForProcess("") }
+
+// CommitPromote atomically replaces a contiguous, aligned, same-node run of
+// base pages with one huge page. The original base pages are released from the
+// page ledger and their bytes are no longer charged as base; the huge page is
+// charged at its own size. Pinned members are rejected, preventing a fixed page
+// from being silently swapped out. Any pending migration moves that reference a
+// retired member are blocked so an older plan can never touch the replaced
+// pages. The whole operation either applies or leaves the ledger untouched.
+func (s *Store) CommitPromote(spec PromoteSpec) (Page, Group, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if spec.GroupID == "" {
+		return Page{}, Group{}, errors.New("group id is required")
+	}
+	if _, ok := s.Groups[spec.GroupID]; ok {
+		return Page{}, Group{}, fmt.Errorf("group %q already exists", spec.GroupID)
+	}
+	if spec.HugePageSize == 0 || spec.BasePageSize == 0 || spec.HugePageSize%spec.BasePageSize != 0 {
+		return Page{}, Group{}, errors.New("invalid promotion page sizes")
+	}
+	count := spec.HugePageSize / spec.BasePageSize
+	if uint64(len(spec.Members)) != count || count == 0 {
+		return Page{}, Group{}, fmt.Errorf("promotion needs %d members, got %d", count, len(spec.Members))
+	}
+	if (spec.Start*spec.BasePageSize)%spec.HugePageSize != 0 {
+		return Page{}, Group{}, errors.New("promotion start is not huge-page aligned")
+	}
+	proc, ok := s.Processes[spec.ProcessID]
+	if !ok {
+		return Page{}, Group{}, fmt.Errorf("unknown process %q", spec.ProcessID)
+	}
+	mapping, ok := s.Mappings[spec.MappingID]
+	if !ok || mapping.ProcessID != spec.ProcessID {
+		return Page{}, Group{}, fmt.Errorf("mapping %q does not belong to process %q", spec.MappingID, spec.ProcessID)
+	}
+	if mapping.Kind != topology.Base || mapping.PageSize != spec.BasePageSize {
+		return Page{}, Group{}, errors.New("promotion source mapping is not a base mapping of the expected page size")
+	}
+	if !ContainsInt(proc.AllowedNodes, spec.Node) {
+		return Page{}, Group{}, fmt.Errorf("node %d is not allowed for process %q", spec.Node, spec.ProcessID)
+	}
+	members := make([]PageID, 0, count)
+	for i := uint64(0); i < count; i++ {
+		want := spec.Members[i]
+		if want.Index != spec.Start+i || want.ProcessID != spec.ProcessID || want.MappingID != spec.MappingID {
+			return Page{}, Group{}, fmt.Errorf("group member %s is out of sequence", want.String())
+		}
+		key := want.String()
+		p, ok := s.Pages[key]
+		if !ok {
+			return Page{}, Group{}, fmt.Errorf("group member %s is not resident", key)
+		}
+		if p.ID != want {
+			return Page{}, Group{}, fmt.Errorf("group member %s has an unexpected identity", key)
+		}
+		if p.Kind != topology.Base || p.Bytes != spec.BasePageSize {
+			return Page{}, Group{}, fmt.Errorf("group member %s is not a base page", key)
+		}
+		if p.Node != spec.Node {
+			return Page{}, Group{}, fmt.Errorf("group member %s resides on node %d, not %d", key, p.Node, spec.Node)
+		}
+		if p.Pinned {
+			return Page{}, Group{}, fmt.Errorf("group member %s is pinned and cannot be replaced", key)
+		}
+		members = append(members, p.ID)
+	}
+	for _, g := range s.Groups {
+		if g.MappingID != spec.MappingID || g.ProcessID != spec.ProcessID {
+			continue
+		}
+		if spec.Start < g.Start+uint64(len(g.Members)) && g.Start < spec.Start+count {
+			return Page{}, Group{}, fmt.Errorf("promotion span overlaps existing group %q", g.ID)
+		}
+	}
+	u := s.usageLocked(spec.Node, topology.Huge)
+	if u.Used+spec.HugePageSize > spec.HugeCapacity {
+		return Page{}, Group{}, fmt.Errorf("huge capacity exceeded on node %d: used=%d request=%d capacity=%d", spec.Node, u.Used, spec.HugePageSize, spec.HugeCapacity)
+	}
+	hugeIndex := spec.Start * spec.BasePageSize / spec.HugePageSize
+	hugeID := PageID{ProcessID: spec.ProcessID, MappingID: spec.HugeMappingID, Index: hugeIndex}
+	// Look for any resident incarnation at this huge index; a promotion must
+	// not silently overwrite an existing huge page. The identity is checked
+	// without a generation because generations are unique per incarnation.
+	for _, p := range s.Pages {
+		if p.ID.ProcessID == spec.ProcessID && p.ID.MappingID == spec.HugeMappingID && p.ID.Index == hugeIndex {
+			return Page{}, Group{}, fmt.Errorf("huge page at index %d of %q is already resident", hugeIndex, spec.HugeMappingID)
+		}
+	}
+	if hm, ok := s.Mappings[spec.HugeMappingID]; ok {
+		if hm.ProcessID != spec.ProcessID || hm.Kind != topology.Huge || hm.PageSize != spec.HugePageSize {
+			return Page{}, Group{}, fmt.Errorf("huge companion mapping %q is incompatible", spec.HugeMappingID)
+		}
+		if hugeIndex >= hm.Length/spec.HugePageSize {
+			return Page{}, Group{}, fmt.Errorf("huge index %d is outside mapping %q", hugeIndex, spec.HugeMappingID)
+		}
+	} else {
+		length := spec.HugeMappingLength
+		if length == 0 {
+			length = (hugeIndex + 1) * spec.HugePageSize
+		}
+		if length%spec.HugePageSize != 0 || hugeIndex >= length/spec.HugePageSize {
+			return Page{}, Group{}, errors.New("huge companion mapping length does not cover the promoted index")
+		}
+		s.Mappings[spec.HugeMappingID] = Mapping{ID: spec.HugeMappingID, ProcessID: spec.ProcessID, Kind: topology.Huge, Length: length, PageSize: spec.HugePageSize, CreatedAt: s.Now().UTC()}
+	}
+	// The companion mapping must cover every huge index already in use, even
+	// when the source mapping was only partially resident at the first merge.
+	if spec.HugeMappingLength > 0 {
+		hm := s.Mappings[spec.HugeMappingID]
+		if hm.Length < spec.HugeMappingLength {
+			hm.Length = spec.HugeMappingLength
+			s.Mappings[spec.HugeMappingID] = hm
+		}
+	}
+	hugeID.Generation = s.newGenerationLocked()
+	now := s.Now().UTC()
+	var hottest uint64
+	for i, m := range members {
+		delete(s.Pages, m.String())
+		if i < len(spec.Hotness) && spec.Hotness[i] > hottest {
+			hottest = spec.Hotness[i]
+		}
+	}
+	hugeID.Generation = s.newGenerationLocked()
+	huge := Page{ID: hugeID, Node: spec.Node, Kind: topology.Huge, Bytes: spec.HugePageSize, Hotness: hottest, Charge: spec.HugePageSize, UpdatedAt: now}
+	s.Pages[hugeID.String()] = huge
+	group := Group{ID: spec.GroupID, ProcessID: spec.ProcessID, MappingID: spec.MappingID, Node: spec.Node, Start: spec.Start, BasePageSize: spec.BasePageSize, Bytes: spec.HugePageSize, Page: hugeID, HugeMapping: spec.HugeMappingID, Members: members, Hotness: append([]uint64(nil), spec.Hotness...), CreatedAt: now, UpdatedAt: now}
+	s.Groups[group.ID] = group
+	s.blockMovesForMembersLocked(members, spec.GroupID)
+	s.recomputeStrandedLocked(spec.ProcessID)
+	s.Generation++
+	return huge, group.Clone(), nil
+}
+
+// CommitDemote splits a live huge page back into its recorded base pages. The
+// restored pages receive fresh generations, so plans that referenced either the
+// retired base identities or the old huge incarnation cannot match them. A
+// pinned huge page is a fixed page and is never split silently.
+func (s *Store) CommitDemote(spec DemoteSpec, baseCapacity uint64) (Group, []Page, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	g, ok := s.Groups[spec.GroupID]
+	if !ok {
+		return Group{}, nil, fmt.Errorf("unknown group %q", spec.GroupID)
+	}
+	if g.Page != spec.Expected {
+		return Group{}, nil, ErrConflict
+	}
+	huge, ok := s.Pages[g.Page.String()]
+	if !ok || huge.ID.Generation != g.Page.Generation {
+		return Group{}, nil, ErrConflict
+	}
+	if huge.Kind != topology.Huge || huge.Bytes != g.Bytes || huge.Node != g.Node {
+		return Group{}, nil, errors.New("group huge page shape changed")
+	}
+	if huge.Pinned {
+		return Group{}, nil, fmt.Errorf("group %q huge page is pinned and cannot be split", g.ID)
+	}
+	if g.BasePageSize == 0 || g.Bytes%g.BasePageSize != 0 || uint64(len(g.Members))*g.BasePageSize != g.Bytes {
+		return Group{}, nil, errors.New("group accounting is inconsistent")
+	}
+	u := s.usageLocked(g.Node, topology.Base)
+	if u.Used+g.Bytes > baseCapacity {
+		return Group{}, nil, fmt.Errorf("base capacity exceeded on node %d: used=%d demote=%d capacity=%d", g.Node, u.Used, g.Bytes, baseCapacity)
+	}
+	now := s.Now().UTC()
+	restored := make([]Page, 0, len(g.Members))
+	for i, m := range g.Members {
+		id := m
+		if !spec.Preserve {
+			id = PageID{ProcessID: m.ProcessID, MappingID: m.MappingID, Index: m.Index, Generation: s.newGenerationLocked()}
+		}
+		key := id.String()
+		if _, exists := s.Pages[key]; exists {
+			return Group{}, nil, fmt.Errorf("restored page %s already exists", key)
+		}
+		var hot uint64
+		if i < len(g.Hotness) {
+			hot = g.Hotness[i]
+		}
+		p := Page{ID: id, Node: g.Node, Kind: topology.Base, Bytes: g.BasePageSize, Hotness: hot, Charge: g.BasePageSize, UpdatedAt: now}
+		s.Pages[key] = p
+		restored = append(restored, p)
+	}
+	delete(s.Pages, g.Page.String())
+	delete(s.Groups, g.ID)
+	s.recomputeStrandedLocked(g.ProcessID)
+	s.Generation++
+	return g.Clone(), restored, nil
+}
+
+// RestoreGroup undoes a demotion after the backend refused the split. It
+// removes the freshly restored base pages, reinstalls the group's huge page as
+// it was recorded in group.Page, and puts the group back. It is the inverse of
+// CommitDemote with Preserve=false and is only used for local rollback.
+func (s *Store) RestoreGroup(group Group, restored []Page) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.Groups[group.ID]; ok {
+		return fmt.Errorf("group %q is already present", group.ID)
+	}
+	for _, p := range restored {
+		if _, ok := s.Pages[p.ID.String()]; !ok {
+			return fmt.Errorf("restored page %s is missing", p.ID.String())
+		}
+	}
+	for _, p := range restored {
+		delete(s.Pages, p.ID.String())
+	}
+	huge := Page{ID: group.Page, Node: group.Node, Kind: topology.Huge, Bytes: group.Bytes, Charge: group.Bytes, UpdatedAt: s.Now().UTC()}
+	if _, ok := s.Pages[huge.ID.String()]; ok {
+		return fmt.Errorf("huge page %s is already present", huge.ID.String())
+	}
+	s.Pages[huge.ID.String()] = huge
+	s.Groups[group.ID] = group.Clone()
+	s.recomputeStrandedLocked(group.ProcessID)
+	s.Generation++
+	return nil
+}
+
+func (s *Store) blockMovesForMembersLocked(members []PageID, groupID string) {
+	victims := map[string]bool{}
+	for _, m := range members {
+		victims[m.String()] = true
+	}
+	for batchID, b := range s.Batches {
+		if b.State == BatchCompleted || b.State == BatchCancelled {
+			continue
+		}
+		changed := false
+		for i := range b.Moves {
+			m := &b.Moves[i]
+			if !victims[m.Page.String()] || m.Status == "done" || m.Status == "blocked" {
+				continue
+			}
+			m.Status = "blocked"
+			m.Error = fmt.Sprintf("page replaced by promotion group %s", groupID)
+			b.BlockedBytes += m.Bytes
+			changed = true
+		}
+		if changed {
+			b.State = BatchBlocked
+			b.UpdatedAt = s.Now().UTC()
+			s.Batches[batchID] = b
+		}
+	}
+}
+
 func (s *Store) PagesForProcess(processID string) []Page {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -352,6 +655,18 @@ func (s *Store) CommitMove(batchID string, index int, expected PageID, to int) e
 	page.LastBatch = batchID
 	page.UpdatedAt = s.Now().UTC()
 	s.Pages[expected.String()] = page
+	// A promotion group tracks the node its huge page lives on. If the huge
+	// page is migrated, the group follows so a later demotion restores the
+	// base pages on the node that actually holds the data.
+	if page.Kind == topology.Huge {
+		for gid, g := range s.Groups {
+			if g.Page == expected {
+				g.Node = to
+				g.UpdatedAt = s.Now().UTC()
+				s.Groups[gid] = g
+			}
+		}
+	}
 	m.Status = "done"
 	m.Error = ""
 	b.Moves[index] = m

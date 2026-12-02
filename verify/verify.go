@@ -88,6 +88,29 @@ func Run(t topology.Topology, s *ledger.Store, b residency.Backend, processID st
 			r.add(Issue{Code: "capacity-exceeded", Severity: Error, Message: fmt.Sprintf("node %d %s capacity exceeded", key.Node, key.Kind), Expected: n.Capacity[key.Kind], Observed: used})
 		}
 	}
+	for _, g := range s.AllGroups() {
+		if processID != "" && g.ProcessID != processID {
+			continue
+		}
+		huge, ok := s.Page(g.Page)
+		if !ok {
+			r.add(Issue{Code: "group-page-missing", Severity: Error, ProcessID: g.ProcessID, Page: g.Page.String(), Message: "promotion group has no resident huge page", Expected: g.Bytes})
+			continue
+		}
+		if huge.Kind != topology.Huge || huge.Bytes != g.Bytes || huge.Node != g.Node {
+			r.add(Issue{Code: "group-shape", Severity: Error, ProcessID: g.ProcessID, Page: g.Page.String(), Message: "promotion huge page shape differs from its group", Expected: fmt.Sprintf("%s/%d/%d", topology.Huge, g.Bytes, g.Node), Observed: fmt.Sprintf("%s/%d/%d", huge.Kind, huge.Bytes, huge.Node)})
+		}
+		var memberBytes uint64
+		for _, m := range g.Members {
+			if _, live := s.Page(m); live {
+				r.add(Issue{Code: "group-member-live", Severity: Error, ProcessID: g.ProcessID, Page: m.String(), Message: "retired base page is still resident"})
+			}
+			memberBytes += g.BasePageSize
+		}
+		if memberBytes != g.Bytes {
+			r.add(Issue{Code: "group-accounting", Severity: Error, ProcessID: g.ProcessID, Page: g.Page.String(), Message: "promotion group member bytes do not match the huge size", Expected: g.Bytes, Observed: memberBytes})
+		}
+	}
 	if r.LedgerBytes != r.ObservedBytes {
 		r.add(Issue{Code: "byte-total", Severity: Error, Message: "ledger and observed byte totals differ", Expected: r.LedgerBytes, Observed: r.ObservedBytes})
 	}

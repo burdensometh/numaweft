@@ -15,9 +15,11 @@ import (
 
 type snapshotPayload struct {
 	Generation   uint64            `json:"generation"`
+	NextGen      uint64            `json:"next_generation,omitempty"`
 	Processes    []Process         `json:"processes"`
 	Mappings     []Mapping         `json:"mappings"`
 	Pages        []Page            `json:"pages"`
+	Groups       []Group           `json:"groups,omitempty"`
 	Reservations []Reservation     `json:"reservations"`
 	Batches      []MigrationBatch  `json:"batches"`
 	Receipts     map[string][]byte `json:"receipts"`
@@ -33,7 +35,7 @@ type Envelope struct {
 func (s *Store) MarshalSnapshot(topologyFingerprint string) ([]byte, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	p := snapshotPayload{Generation: s.Generation, Receipts: map[string][]byte{}}
+	p := snapshotPayload{Generation: s.Generation, NextGen: s.NextGen, Receipts: map[string][]byte{}}
 	for _, v := range s.Processes {
 		p.Processes = append(p.Processes, v)
 	}
@@ -42,6 +44,9 @@ func (s *Store) MarshalSnapshot(topologyFingerprint string) ([]byte, error) {
 	}
 	for _, v := range s.Pages {
 		p.Pages = append(p.Pages, v)
+	}
+	for _, v := range s.Groups {
+		p.Groups = append(p.Groups, v.Clone())
 	}
 	for _, v := range s.Reservations {
 		p.Reservations = append(p.Reservations, v)
@@ -55,6 +60,7 @@ func (s *Store) MarshalSnapshot(topologyFingerprint string) ([]byte, error) {
 	sort.Slice(p.Processes, func(i, j int) bool { return p.Processes[i].ID < p.Processes[j].ID })
 	sort.Slice(p.Mappings, func(i, j int) bool { return p.Mappings[i].ID < p.Mappings[j].ID })
 	sort.Slice(p.Pages, func(i, j int) bool { return p.Pages[i].ID.String() < p.Pages[j].ID.String() })
+	sort.Slice(p.Groups, func(i, j int) bool { return p.Groups[i].ID < p.Groups[j].ID })
 	sort.Slice(p.Reservations, func(i, j int) bool { return p.Reservations[i].ID < p.Reservations[j].ID })
 	sort.Slice(p.Batches, func(i, j int) bool { return p.Batches[i].ID < p.Batches[j].ID })
 	raw, err := json.Marshal(p)
@@ -104,6 +110,10 @@ func UnmarshalSnapshot(data []byte, expectedTopology string) (*Store, error) {
 func storeFromPayload(p snapshotPayload) *Store {
 	s := New()
 	s.Generation = p.Generation
+	s.NextGen = p.NextGen
+	if s.NextGen <= s.Generation {
+		s.NextGen = s.Generation
+	}
 	for _, v := range p.Processes {
 		s.Processes[v.ID] = v
 	}
@@ -112,6 +122,20 @@ func storeFromPayload(p snapshotPayload) *Store {
 	}
 	for _, v := range p.Pages {
 		s.Pages[v.ID.String()] = v
+		if v.ID.Generation > s.NextGen {
+			s.NextGen = v.ID.Generation
+		}
+	}
+	for _, v := range p.Groups {
+		s.Groups[v.ID] = v.Clone()
+		if v.Page.Generation > s.NextGen {
+			s.NextGen = v.Page.Generation
+		}
+		for _, m := range v.Members {
+			if m.Generation > s.NextGen {
+				s.NextGen = m.Generation
+			}
+		}
 	}
 	for _, v := range p.Reservations {
 		s.Reservations[v.ID] = v

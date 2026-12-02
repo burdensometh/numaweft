@@ -17,12 +17,13 @@ import (
 )
 
 type Service struct {
-	mu       sync.RWMutex
-	topo     topology.Topology
-	ledger   *ledger.Store
-	backend  *residency.Synthetic
-	placer   *placement.Engine
-	migrator *migration.Engine
+	mu        sync.RWMutex
+	topo      topology.Topology
+	ledger    *ledger.Store
+	backend   *residency.Synthetic
+	placer    *placement.Engine
+	migrator  *migration.Engine
+	promotion *migration.PromotionEngine
 }
 
 func New(t topology.Topology) (*Service, error) {
@@ -36,6 +37,7 @@ func New(t topology.Topology) (*Service, error) {
 func (s *Service) wire() {
 	s.placer = placement.New(s.Topology, s.ledger, s.backend)
 	s.migrator = migration.New(s.Topology, s.ledger, s.backend)
+	s.promotion = migration.NewPromotionEngine(s.Topology, s.ledger, s.backend)
 }
 func (s *Service) Topology() topology.Topology {
 	s.mu.RLock()
@@ -68,6 +70,15 @@ func (s *Service) PlanMigration(r migration.PlanRequest) (migration.PlanReceipt,
 }
 func (s *Service) RunMigration(r migration.RunRequest) (migration.RunReceipt, error) {
 	return s.migrator.Run(r)
+}
+func (s *Service) Promote(r migration.PromoteRequest) (migration.PromoteReceipt, error) {
+	return s.promotion.Promote(r)
+}
+func (s *Service) Demote(r migration.DemoteRequest) (migration.DemoteReceipt, error) {
+	return s.promotion.Demote(r)
+}
+func (s *Service) Groups(processID string) []ledger.Group {
+	return s.ledger.GroupsForProcess(processID)
 }
 func (s *Service) Verify(processID string) verify.Report {
 	return verify.Run(s.Topology(), s.ledger, s.backend, processID)
@@ -134,24 +145,26 @@ func Reopen(path string) (*Service, error) {
 }
 
 type Request struct {
-	ID             string                 `json:"id"`
-	Op             string                 `json:"op"`
-	Topology       json.RawMessage        `json:"topology,omitempty"`
-	Process        *ledger.Process        `json:"process,omitempty"`
-	Allocation     *placement.Request     `json:"allocation,omitempty"`
-	Plan           *migration.PlanRequest `json:"plan,omitempty"`
-	Run            *migration.RunRequest  `json:"run,omitempty"`
-	ProcessID      string                 `json:"process_id,omitempty"`
-	AllowedNodes   []int                  `json:"allowed_nodes,omitempty"`
-	BatchID        string                 `json:"batch_id,omitempty"`
-	Page           *ledger.PageID         `json:"page,omitempty"`
-	Pinned         *bool                  `json:"pinned,omitempty"`
-	Hotness        *uint64                `json:"hotness,omitempty"`
-	Node           int                    `json:"node,omitempty"`
-	Online         *bool                  `json:"online,omitempty"`
-	FailureOrdinal int                    `json:"failure_ordinal,omitempty"`
-	FailureMessage string                 `json:"failure_message,omitempty"`
-	Path           string                 `json:"path,omitempty"`
+	ID             string                    `json:"id"`
+	Op             string                    `json:"op"`
+	Topology       json.RawMessage           `json:"topology,omitempty"`
+	Process        *ledger.Process           `json:"process,omitempty"`
+	Allocation     *placement.Request        `json:"allocation,omitempty"`
+	Plan           *migration.PlanRequest    `json:"plan,omitempty"`
+	Run            *migration.RunRequest     `json:"run,omitempty"`
+	Promote        *migration.PromoteRequest `json:"promote,omitempty"`
+	Demote         *migration.DemoteRequest  `json:"demote,omitempty"`
+	ProcessID      string                    `json:"process_id,omitempty"`
+	AllowedNodes   []int                     `json:"allowed_nodes,omitempty"`
+	BatchID        string                    `json:"batch_id,omitempty"`
+	Page           *ledger.PageID            `json:"page,omitempty"`
+	Pinned         *bool                     `json:"pinned,omitempty"`
+	Hotness        *uint64                   `json:"hotness,omitempty"`
+	Node           int                       `json:"node,omitempty"`
+	Online         *bool                     `json:"online,omitempty"`
+	FailureOrdinal int                       `json:"failure_ordinal,omitempty"`
+	FailureMessage string                    `json:"failure_message,omitempty"`
+	Path           string                    `json:"path,omitempty"`
 }
 type Response struct {
 	ID     string `json:"id,omitempty"`
@@ -243,6 +256,20 @@ func (r *Router) handle(q Request) (any, error) {
 			return nil, errors.New("run is required")
 		}
 		return s.RunMigration(*q.Run)
+	case "promote":
+		if q.Promote == nil {
+			return nil, errors.New("promote is required")
+		}
+		return s.Promote(*q.Promote)
+	case "demote":
+		if q.Demote == nil {
+			return nil, errors.New("demote is required")
+		}
+		return s.Demote(*q.Demote)
+	case "groups":
+		return s.Groups(q.ProcessID), nil
+	case "audit":
+		return s.ledger.Audit(s.Topology()), nil
 	case "rebind":
 		return s.Rebind(q.ProcessID, q.AllowedNodes, q.BatchID)
 	case "verify":
@@ -262,6 +289,14 @@ func (r *Router) handle(q Request) (any, error) {
 			return nil, errors.New("page is required")
 		}
 		return map[string]any{"page": q.Page.String(), "node": q.Node}, s.backend.RelocateExternally(*q.Page, q.Node)
+	case "drop_page":
+		if q.Page == nil {
+			return nil, errors.New("page is required")
+		}
+		if err := s.backend.DropPage(*q.Page); err != nil {
+			return nil, err
+		}
+		return map[string]any{"page": q.Page.String()}, nil
 	case "checkpoint":
 		if q.Path == "" {
 			return nil, errors.New("path is required")
@@ -281,5 +316,5 @@ func inspect(s *Service, processID string) any {
 	observed := s.backend.Observe(processID)
 	sort.Slice(pages, func(i, j int) bool { return pages[i].ID.String() < pages[j].ID.String() })
 	p, _ := s.ledger.Process(processID)
-	return map[string]any{"process": p, "pages": pages, "residency": observed, "topology_epoch": s.Topology().Epoch, "ledger_generation": s.ledger.Generation}
+	return map[string]any{"process": p, "pages": pages, "groups": s.ledger.GroupsForProcess(processID), "residency": observed, "topology_epoch": s.Topology().Epoch, "ledger_generation": s.ledger.Generation}
 }

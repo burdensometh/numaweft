@@ -86,6 +86,62 @@ type Reservation struct {
 	Purpose   string            `json:"purpose"`
 }
 
+// Group records that a set of base pages in one mapping was replaced by a
+// single huge page. Members holds the identities that were retired; Page holds
+// the huge page that took their place. A group only exists while the huge page
+// is resident; demotion removes the group and restores base pages with fresh
+// generations so stale migration plans cannot match either shape.
+type Group struct {
+	ID           string    `json:"id"`
+	ProcessID    string    `json:"process_id"`
+	MappingID    string    `json:"mapping_id"`
+	Node         int       `json:"node"`
+	Start        uint64    `json:"start_index"`
+	BasePageSize uint64    `json:"base_page_size"`
+	Bytes        uint64    `json:"bytes"`
+	Page         PageID    `json:"page"`
+	HugeMapping  string    `json:"huge_mapping"`
+	Members      []PageID  `json:"members"`
+	Hotness      []uint64  `json:"member_hotness,omitempty"`
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
+}
+
+func (g Group) Clone() Group {
+	g.Members = append([]PageID(nil), g.Members...)
+	g.Hotness = append([]uint64(nil), g.Hotness...)
+	return g
+}
+
+// PromoteSpec is the fully validated description of a base-to-huge merge.
+// The store re-checks every precondition under its lock so a concurrent
+// mutation between planning and commit cannot slip through.
+type PromoteSpec struct {
+	GroupID           string
+	ProcessID         string
+	MappingID         string
+	Start             uint64
+	Members           []PageID
+	Node              int
+	BasePageSize      uint64
+	HugePageSize      uint64
+	HugeMappingID     string
+	HugeMappingLength uint64
+	HugeIndex         uint64
+	HugeCapacity      uint64
+	Hotness           []uint64
+}
+
+// DemoteSpec identifies the huge page incarnation that may be split back into
+// its original base pages. Preserve restores the exact original identities
+// (used for a promotion rollback); a normal demotion assigns fresh generations
+// so stale plans cannot match the restored pages.
+type DemoteSpec struct {
+	GroupID  string
+	Expected PageID
+	Preserve bool
+}
+
 type BatchState string
 
 const (

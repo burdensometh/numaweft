@@ -105,6 +105,32 @@ func (s *Store) Audit(t topology.Topology) Audit {
 	}
 	sort.Strings(a.IncompleteBatches)
 	sort.Strings(a.ExpiredReservations)
+	if len(s.Groups) > 0 {
+		for id, g := range s.Groups {
+			huge, ok := s.Pages[g.Page.String()]
+			if !ok {
+				a.Issues = append(a.Issues, InvariantIssue{Code: "group-page", Entity: id, Message: "promotion group has no resident huge page"})
+			} else {
+				if huge.Kind != topology.Huge || huge.Bytes != g.Bytes || huge.Node != g.Node {
+					a.Issues = append(a.Issues, InvariantIssue{Code: "group-shape", Entity: id, Message: "promotion group huge page shape is inconsistent"})
+				}
+				if huge.Charge != huge.Bytes {
+					a.Issues = append(a.Issues, InvariantIssue{Code: "group-charge", Entity: id, Message: "promotion huge page charge differs from bytes", Repairable: true})
+				}
+			}
+			if uint64(len(g.Members)) == 0 || g.BasePageSize == 0 || uint64(len(g.Members))*g.BasePageSize != g.Bytes {
+				a.Issues = append(a.Issues, InvariantIssue{Code: "group-bytes", Entity: id, Message: "promotion group member bytes do not add up"})
+			}
+			for _, m := range g.Members {
+				if _, ok := s.Pages[m.String()]; ok {
+					a.Issues = append(a.Issues, InvariantIssue{Code: "group-member-live", Entity: m.String(), Message: "retired base page still resides in the ledger"})
+				}
+				if m.ProcessID != g.ProcessID || m.MappingID != g.MappingID {
+					a.Issues = append(a.Issues, InvariantIssue{Code: "group-owner", Entity: m.String(), Message: "promotion member belongs to another mapping"})
+				}
+			}
+		}
+	}
 	sort.Slice(a.Issues, func(i, j int) bool {
 		if a.Issues[i].Code != a.Issues[j].Code {
 			return a.Issues[i].Code < a.Issues[j].Code

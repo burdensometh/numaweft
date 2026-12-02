@@ -46,6 +46,58 @@ type Backend interface {
 	Snapshot() Snapshot
 	Restore(Snapshot) error
 }
+
+// GroupReplacer is implemented by backends that can atomically swap a set of
+// resident pages for a replacement set. It is optional (a type assertion) so
+// simple test backends stay valid; promotion and demotion require it.
+type GroupReplacer interface {
+	ReplaceGroup(remove []ledger.PageID, add []Observation) error
+}
+
+// ReplaceGroup removes every page in remove and installs add in one step. It
+// either applies both halves or neither, so a replaced set can never leave two
+// live copies behind. Every retired page must be resident with a matching
+// generation, and every replacement page must not already be resident.
+func (b *Synthetic) ReplaceGroup(remove []ledger.PageID, add []Observation) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	seen := map[string]bool{}
+	for _, id := range remove {
+		key := id.String()
+		if seen[key] {
+			return fmt.Errorf("duplicate replacement source %s", key)
+		}
+		seen[key] = true
+		p, ok := b.pages[key]
+		if !ok {
+			return fmt.Errorf("replacement source %s is not resident", key)
+		}
+		if p.Page.Generation != id.Generation {
+			return fmt.Errorf("replacement source %s generation conflict", key)
+		}
+	}
+	for _, p := range add {
+		if p.Bytes == 0 || !p.Kind.Valid() {
+			return fmt.Errorf("invalid replacement page %s", p.Page.String())
+		}
+		if seen[p.Page.String()] {
+			return fmt.Errorf("replacement page %s is also being removed", p.Page.String())
+		}
+		if _, exists := b.pages[p.Page.String()]; exists {
+			return fmt.Errorf("replacement page %s already resident", p.Page.String())
+		}
+	}
+	for _, id := range remove {
+		delete(b.pages, id.String())
+	}
+	for _, p := range add {
+		b.sequence++
+		p.Sequence = b.sequence
+		b.pages[p.Page.String()] = p
+	}
+	return nil
+}
+
 type Snapshot struct {
 	Sequence  uint64         `json:"sequence"`
 	Pages     []Observation  `json:"pages"`
@@ -153,6 +205,19 @@ func (b *Synthetic) RelocateExternally(id ledger.PageID, node int) error {
 	p.Node = node
 	p.Sequence = b.sequence
 	b.pages[id.String()] = p
+	return nil
+}
+
+// DropPage removes one page from the residency backend without touching the
+// ledger. It models external loss so callers can validate that a failed
+// replacement leaves the ledger whole.
+func (b *Synthetic) DropPage(id ledger.PageID) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if _, ok := b.pages[id.String()]; !ok {
+		return errors.New("page not found")
+	}
+	delete(b.pages, id.String())
 	return nil
 }
 func (b *Synthetic) Snapshot() Snapshot {
