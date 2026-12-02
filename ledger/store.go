@@ -22,10 +22,50 @@ type Store struct {
 	Batches      map[string]MigrationBatch `json:"batches"`
 	Receipts     map[string][]byte         `json:"receipts"`
 	Now          func() time.Time          `json:"-"`
+
+	// hotIndexes and pageCounts are derived state, rebuilt from Pages. They
+	// never participate in snapshots: the persisted format stays unchanged and
+	// reopen reconstructs identical indexes from the canonical page records.
+	hotIndexes map[string]*hotIndex `json:"-"`
+	pageCounts map[string]int       `json:"-"`
 }
 
 func New() *Store {
-	return &Store{Generation: 1, Processes: map[string]Process{}, Mappings: map[string]Mapping{}, Pages: map[string]Page{}, Reservations: map[string]Reservation{}, Batches: map[string]MigrationBatch{}, Receipts: map[string][]byte{}, Now: time.Now}
+	return &Store{Generation: 1, Processes: map[string]Process{}, Mappings: map[string]Mapping{}, Pages: map[string]Page{}, Reservations: map[string]Reservation{}, Batches: map[string]MigrationBatch{}, Receipts: map[string][]byte{}, hotIndexes: map[string]*hotIndex{}, pageCounts: map[string]int{}, Now: time.Now}
+}
+
+// rebuildHotIndexesLocked reconstructs the incremental hotness indexes from
+// scratch. Used by clone and snapshot reopen, where no derived state exists.
+func (s *Store) rebuildHotIndexesLocked() {
+	s.hotIndexes = map[string]*hotIndex{}
+	s.pageCounts = map[string]int{}
+	keys := map[string][]hotKey{}
+	for _, p := range s.Pages {
+		proc := p.ID.ProcessID
+		s.pageCounts[proc]++
+		keys[proc] = append(keys[proc], hotKey{Hotness: p.Hotness, Page: p.ID})
+	}
+	for proc, ks := range keys {
+		s.hotIndexes[proc] = buildHotIndex(ks)
+	}
+}
+
+func (s *Store) indexPageLocked(p Page) {
+	proc := p.ID.ProcessID
+	idx := s.hotIndexes[proc]
+	if idx == nil {
+		idx = &hotIndex{}
+		s.hotIndexes[proc] = idx
+	}
+	idx.insert(hotKey{Hotness: p.Hotness, Page: p.ID})
+	s.pageCounts[proc]++
+}
+
+func (s *Store) unindexPageLocked(p Page) {
+	proc := p.ID.ProcessID
+	if idx := s.hotIndexes[proc]; idx != nil && idx.delete(hotKey{Hotness: p.Hotness, Page: p.ID}) {
+		s.pageCounts[proc]--
+	}
 }
 
 func (s *Store) Clone() *Store { s.mu.RLock(); defer s.mu.RUnlock(); return s.cloneLocked() }
@@ -55,6 +95,7 @@ func (s *Store) cloneLocked() *Store {
 	for k, v := range s.Receipts {
 		o.Receipts[k] = append([]byte(nil), v...)
 	}
+	o.rebuildHotIndexesLocked()
 	return o
 }
 
@@ -142,6 +183,9 @@ func (s *Store) SetHotness(id PageID, hot uint64) error {
 	if !ok {
 		return fmt.Errorf("unknown page %s", key)
 	}
+	if idx := s.hotIndexes[id.ProcessID]; idx != nil {
+		idx.upsert(hotKey{Hotness: p.Hotness, Page: p.ID}, hotKey{Hotness: hot, Page: p.ID})
+	}
 	p.Hotness = hot
 	p.UpdatedAt = s.Now().UTC()
 	s.Pages[key] = p
@@ -226,10 +270,50 @@ func (s *Store) CommitPages(reservationID string, pages []Page) ([]Page, error) 
 		pages[i].Charge = pages[i].Bytes
 		pages[i].UpdatedAt = now
 		s.Pages[pages[i].ID.String()] = pages[i]
+		s.indexPageLocked(pages[i])
 	}
 	delete(s.Reservations, reservationID)
 	s.Generation++
 	return append([]Page(nil), pages...), nil
+}
+
+// ReleasePages removes committed pages from the ledger and keeps the hotness
+// index consistent. It is the free path that pairs with CommitPages. A page
+// referenced by any non-terminal batch cannot be released: an in-flight or
+// blocked migration still holds its identity, so callers must complete or
+// cancel that batch first. Missing entries are reported rather than silently
+// ignored.
+func (s *Store) ReleasePages(ids []PageID) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, id := range ids {
+		page, ok := s.Pages[id.String()]
+		if !ok {
+			return 0, fmt.Errorf("unknown page %s", id.String())
+		}
+		for batchID, b := range s.Batches {
+			if b.State == BatchCompleted || b.State == BatchCancelled {
+				continue
+			}
+			for i := range b.Moves {
+				if b.Moves[i].Page == page.ID {
+					return 0, fmt.Errorf("page %s is held by active batch %q", id.String(), batchID)
+				}
+			}
+		}
+	}
+	released := 0
+	for _, id := range ids {
+		page, ok := s.Pages[id.String()]
+		if !ok {
+			continue
+		}
+		s.unindexPageLocked(page)
+		delete(s.Pages, id.String())
+		released++
+		s.Generation++
+	}
+	return released, nil
 }
 
 func (s *Store) Page(id PageID) (Page, bool) {
@@ -259,6 +343,70 @@ func (s *Store) AllPages() []Page {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID.String() < out[j].ID.String() })
 	return out
+}
+
+// PageCount returns the number of live pages owned by a process. It is
+// maintained by the hotness index, so it answers the planner's "considered"
+// total without walking the page table.
+func (s *Store) PageCount(processID string) int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.pageCounts[processID]
+}
+
+// HotPagesForProcess returns the process's pages in planner order (hotness
+// descending, page identity ascending) using the incremental index. When
+// minHotness is positive, subtrees below the threshold are pruned without
+// being visited, so a sparse hot set costs proportional to the matching pages
+// rather than to the whole process. A zero threshold yields every page.
+func (s *Store) HotPagesForProcess(processID string, minHotness uint64) []Page {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	idx := s.hotIndexes[processID]
+	if idx == nil {
+		return []Page{}
+	}
+	// A sparse threshold match must not pay for a full-table-sized backing
+	// array; append growth is cheap for the few qualifying pages, while the
+	// full-scan case still converges after a handful of reallocations.
+	out := make([]Page, 0, min(idx.len(), 64))
+	idx.scan(minHotness, func(k hotKey) bool {
+		if p, ok := s.Pages[k.Page.String()]; ok {
+			out = append(out, p)
+		}
+		return true
+	})
+	return out
+}
+
+// HotIndexStats reports how many treap nodes a threshold scan touches for the
+// process, alongside the number of index entries it would yield. It exists to
+// make the incremental-query access savings observable without changing plan
+// receipts; both numbers come from the same scan primitive used by
+// HotPagesForProcess.
+func (s *Store) HotIndexStats(processID string, minHotness uint64) (entries int, visits int) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	idx := s.hotIndexes[processID]
+	if idx == nil {
+		return 0, 0
+	}
+	var walk func(*hotNode)
+	walk = func(node *hotNode) {
+		if node == nil {
+			return
+		}
+		visits++
+		if minHotness > 0 && node.key.Hotness < minHotness {
+			walk(node.left)
+			return
+		}
+		walk(node.left)
+		entries++
+		walk(node.right)
+	}
+	walk(idx.root)
+	return entries, visits
 }
 func (s *Store) Usage(node int, kind topology.PageKind) Usage {
 	s.mu.Lock()

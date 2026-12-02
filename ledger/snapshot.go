@@ -122,6 +122,10 @@ func storeFromPayload(p snapshotPayload) *Store {
 	for k, v := range p.Receipts {
 		s.Receipts[k] = v
 	}
+	// Reopen reconstructs the incremental hotness index from the canonical
+	// persisted pages, so threshold queries behave exactly as before the
+	// checkpoint without extending the snapshot format.
+	s.rebuildHotIndexesLocked()
 	return s
 }
 
@@ -163,6 +167,7 @@ func decodeV1(data []byte, expected string) (*Store, error) {
 	for k, b := range v.Batches {
 		s.Batches[k] = b
 	}
+	s.rebuildHotIndexesLocked()
 	return s, nil
 }
 

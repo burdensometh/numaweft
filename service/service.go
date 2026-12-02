@@ -69,6 +69,21 @@ func (s *Service) PlanMigration(r migration.PlanRequest) (migration.PlanReceipt,
 func (s *Service) RunMigration(r migration.RunRequest) (migration.RunReceipt, error) {
 	return s.migrator.Run(r)
 }
+
+// ReleasePages frees committed pages from both the ledger and the residency
+// backend, keeping the planner's hotness index and verification byte totals
+// consistent. The ledger validates first, so a rejected release changes
+// nothing in the backend.
+func (s *Service) ReleasePages(ids []ledger.PageID) (int, error) {
+	n, err := s.ledger.ReleasePages(ids)
+	if err != nil {
+		return 0, err
+	}
+	if got := s.backend.ReleasePages(ids); got != n {
+		return n, fmt.Errorf("released %d ledger pages but %d residency observations", n, got)
+	}
+	return n, nil
+}
 func (s *Service) Verify(processID string) verify.Report {
 	return verify.Run(s.Topology(), s.ledger, s.backend, processID)
 }
@@ -145,6 +160,7 @@ type Request struct {
 	AllowedNodes   []int                  `json:"allowed_nodes,omitempty"`
 	BatchID        string                 `json:"batch_id,omitempty"`
 	Page           *ledger.PageID         `json:"page,omitempty"`
+	Pages          []ledger.PageID        `json:"pages,omitempty"`
 	Pinned         *bool                  `json:"pinned,omitempty"`
 	Hotness        *uint64                `json:"hotness,omitempty"`
 	Node           int                    `json:"node,omitempty"`
@@ -233,6 +249,15 @@ func (r *Router) handle(q Request) (any, error) {
 			return nil, errors.New("page and pinned are required")
 		}
 		return map[string]any{"page": q.Page.String(), "pinned": *q.Pinned}, s.ledger.SetPinned(*q.Page, *q.Pinned)
+	case "release_pages":
+		if len(q.Pages) == 0 {
+			return nil, errors.New("pages are required")
+		}
+		released, err := s.ReleasePages(q.Pages)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"released": released}, nil
 	case "plan_migration":
 		if q.Plan == nil {
 			return nil, errors.New("plan is required")

@@ -41,6 +41,7 @@ type Backend interface {
 	Materialize([]Observation) error
 	Move(MoveRequest) (MoveReceipt, error)
 	Observe(processID string) []Observation
+	ReleasePages([]ledger.PageID) int
 	InjectMoveFailure(ordinal int, errorText string)
 	RelocateExternally(ledger.PageID, int) error
 	Snapshot() Snapshot
@@ -136,6 +137,23 @@ func (b *Synthetic) Observe(processID string) []Observation {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Page.String() < out[j].Page.String() })
 	return out
+}
+
+// ReleasePages drops the backend residency for freed pages. Historical move
+// receipts are retained as audit evidence; missing observations are treated
+// as already released so the call stays idempotent.
+func (b *Synthetic) ReleasePages(ids []ledger.PageID) int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	released := 0
+	for _, id := range ids {
+		if _, ok := b.pages[id.String()]; ok {
+			delete(b.pages, id.String())
+			b.sequence++
+			released++
+		}
+	}
+	return released
 }
 func (b *Synthetic) InjectMoveFailure(ordinal int, msg string) {
 	b.mu.Lock()

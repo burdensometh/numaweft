@@ -3,7 +3,6 @@ package migration
 import (
 	"errors"
 	"fmt"
-	"sort"
 	"sync"
 
 	"numaweft/ledger"
@@ -76,13 +75,17 @@ func (e *Engine) Plan(r PlanRequest) (PlanReceipt, error) {
 			return PlanReceipt{}, fmt.Errorf("target node %d is unavailable or disallowed", id)
 		}
 	}
-	pages := e.Ledger.PagesForProcess(r.ProcessID)
-	sort.SliceStable(pages, func(i, j int) bool {
-		if pages[i].Hotness != pages[j].Hotness {
-			return pages[i].Hotness > pages[j].Hotness
-		}
-		return pages[i].ID.String() < pages[j].ID.String()
-	})
+	// The hotness index answers the threshold gate incrementally: only pages
+	// at or above MinimumHotness are visited, already ordered by (hotness
+	// desc, page id asc) — the exact sequence the historical full stable sort
+	// produced. IncludeCold requests every entry. The receipt's "considered"
+	// total is the whole live page count, maintained alongside the index.
+	minimum := r.MinimumHotness
+	if r.IncludeCold {
+		minimum = 0
+	}
+	candidates := e.Ledger.HotPagesForProcess(r.ProcessID, minimum)
+	receipt := PlanReceipt{Considered: e.Ledger.PageCount(r.ProcessID)}
 	virtual := map[ledger.ChargeKey]uint64{}
 	for _, id := range targets {
 		for _, kind := range []topology.PageKind{topology.Base, topology.Huge} {
@@ -90,13 +93,8 @@ func (e *Engine) Plan(r PlanRequest) (PlanReceipt, error) {
 			virtual[ledger.ChargeKey{Node: id, Kind: kind}] = u.Used + u.Reserved
 		}
 	}
-	receipt := PlanReceipt{}
 	b := ledger.MigrationBatch{ID: r.BatchID, ProcessID: r.ProcessID, TopologyEpoch: t.Epoch, PolicyGeneration: p.PolicyGeneration, State: ledger.BatchPlanned}
-	for _, page := range pages {
-		receipt.Considered++
-		if page.Hotness < r.MinimumHotness && !r.IncludeCold {
-			continue
-		}
+	for _, page := range candidates {
 		if ledger.ContainsInt(targets, page.Node) {
 			receipt.AlreadyPlaced++
 			continue
