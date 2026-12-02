@@ -20,6 +20,7 @@ type snapshotPayload struct {
 	Pages        []Page            `json:"pages"`
 	Reservations []Reservation     `json:"reservations"`
 	Batches      []MigrationBatch  `json:"batches"`
+	Swaps        []PageSwap        `json:"swaps,omitempty"`
 	Receipts     map[string][]byte `json:"receipts"`
 }
 type Envelope struct {
@@ -49,6 +50,9 @@ func (s *Store) MarshalSnapshot(topologyFingerprint string) ([]byte, error) {
 	for _, v := range s.Batches {
 		p.Batches = append(p.Batches, v)
 	}
+	for _, v := range s.Swaps {
+		p.Swaps = append(p.Swaps, v)
+	}
 	for k, v := range s.Receipts {
 		p.Receipts[k] = append([]byte(nil), v...)
 	}
@@ -57,6 +61,7 @@ func (s *Store) MarshalSnapshot(topologyFingerprint string) ([]byte, error) {
 	sort.Slice(p.Pages, func(i, j int) bool { return p.Pages[i].ID.String() < p.Pages[j].ID.String() })
 	sort.Slice(p.Reservations, func(i, j int) bool { return p.Reservations[i].ID < p.Reservations[j].ID })
 	sort.Slice(p.Batches, func(i, j int) bool { return p.Batches[i].ID < p.Batches[j].ID })
+	sort.Slice(p.Swaps, func(i, j int) bool { return p.Swaps[i].ID < p.Swaps[j].ID })
 	raw, err := json.Marshal(p)
 	if err != nil {
 		return nil, err
@@ -118,6 +123,9 @@ func storeFromPayload(p snapshotPayload) *Store {
 	}
 	for _, v := range p.Batches {
 		s.Batches[v.ID] = v
+	}
+	for _, v := range p.Swaps {
+		s.Swaps[v.ID] = v.Clone()
 	}
 	for k, v := range p.Receipts {
 		s.Receipts[k] = v

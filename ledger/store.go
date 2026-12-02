@@ -20,12 +20,13 @@ type Store struct {
 	Pages        map[string]Page           `json:"pages"`
 	Reservations map[string]Reservation    `json:"reservations"`
 	Batches      map[string]MigrationBatch `json:"batches"`
+	Swaps        map[string]PageSwap       `json:"swaps"`
 	Receipts     map[string][]byte         `json:"receipts"`
 	Now          func() time.Time          `json:"-"`
 }
 
 func New() *Store {
-	return &Store{Generation: 1, Processes: map[string]Process{}, Mappings: map[string]Mapping{}, Pages: map[string]Page{}, Reservations: map[string]Reservation{}, Batches: map[string]MigrationBatch{}, Receipts: map[string][]byte{}, Now: time.Now}
+	return &Store{Generation: 1, Processes: map[string]Process{}, Mappings: map[string]Mapping{}, Pages: map[string]Page{}, Reservations: map[string]Reservation{}, Batches: map[string]MigrationBatch{}, Swaps: map[string]PageSwap{}, Receipts: map[string][]byte{}, Now: time.Now}
 }
 
 func (s *Store) Clone() *Store { s.mu.RLock(); defer s.mu.RUnlock(); return s.cloneLocked() }
@@ -51,6 +52,9 @@ func (s *Store) cloneLocked() *Store {
 	for k, v := range s.Batches {
 		v.Moves = append([]Move(nil), v.Moves...)
 		o.Batches[k] = v
+	}
+	for k, v := range s.Swaps {
+		o.Swaps[k] = v.Clone()
 	}
 	for k, v := range s.Receipts {
 		o.Receipts[k] = append([]byte(nil), v...)

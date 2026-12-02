@@ -103,6 +103,42 @@ func (s *Store) Audit(t topology.Topology) Audit {
 			a.IncompleteBatches = append(a.IncompleteBatches, id)
 		}
 	}
+	for id, sw := range s.Swaps {
+		for i, st := range sw.Steps {
+			if st.Page.String() != sw.PageA.String() && st.Page.String() != sw.PageB.String() {
+				a.Issues = append(a.Issues, InvariantIssue{Code: "swap-step-owner", Entity: fmt.Sprintf("%s/%d", id, i), Message: "swap step references a page outside the pair"})
+			}
+			if st.Done && st.OperationID == "" {
+				a.Issues = append(a.Issues, InvariantIssue{Code: "swap-step-id", Entity: fmt.Sprintf("%s/%d", id, i), Message: "done swap step has no operation id"})
+			}
+		}
+		pa, paOK := s.Pages[sw.PageA.String()]
+		pb, pbOK := s.Pages[sw.PageB.String()]
+		if sw.State == SwapCommitted {
+			if !paOK || !pbOK {
+				a.Issues = append(a.Issues, InvariantIssue{Code: "swap-commit", Entity: id, Message: "committed swap page is missing"})
+				continue
+			}
+			if pa.Node != sw.NodeB || pb.Node != sw.NodeA {
+				a.Issues = append(a.Issues, InvariantIssue{Code: "swap-commit", Entity: id, Message: fmt.Sprintf("committed swap residencies wrong: A node=%d want %d, B node=%d want %d", pa.Node, sw.NodeB, pb.Node, sw.NodeA)})
+			}
+			for i, st := range sw.Steps {
+				if !st.Done {
+					a.Issues = append(a.Issues, InvariantIssue{Code: "swap-commit", Entity: fmt.Sprintf("%s/%d", id, i), Message: "committed swap has an incomplete step"})
+				}
+			}
+		} else if sw.State != SwapAborted {
+			// Before the single commit point the ledger must still describe the
+			// original pair on both sides: no one-sided partial flip.
+			if paOK && pa.Node != sw.NodeA {
+				a.Issues = append(a.Issues, InvariantIssue{Code: "swap-partial-commit", Entity: id, Message: fmt.Sprintf("non-committed swap moved page A to node %d (original %d)", pa.Node, sw.NodeA), Repairable: true})
+			}
+			if pbOK && pb.Node != sw.NodeB {
+				a.Issues = append(a.Issues, InvariantIssue{Code: "swap-partial-commit", Entity: id, Message: fmt.Sprintf("non-committed swap moved page B to node %d (original %d)", pb.Node, sw.NodeB), Repairable: true})
+			}
+			a.IncompleteBatches = append(a.IncompleteBatches, "swap:"+id)
+		}
+	}
 	sort.Strings(a.IncompleteBatches)
 	sort.Strings(a.ExpiredReservations)
 	sort.Slice(a.Issues, func(i, j int) bool {
