@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"sort"
 	"sync"
 
@@ -123,14 +122,23 @@ func (s *Service) Checkpoint(path string) error {
 	defer s.mu.RUnlock()
 	return saveCheckpoint(path, s.topo, s.ledger, s.backend)
 }
+
+// Reopen opens a checkpoint store, transparently recovering from the previous
+// generation when the current one is corrupt. Use ReopenWithWarning to learn
+// when a fallback occurred.
 func Reopen(path string) (*Service, error) {
-	t, l, b, err := loadCheckpoint(path)
+	s, _, err := ReopenWithWarning(path)
+	return s, err
+}
+
+// checkpointStoreInfo reports the store layout used by the given path; it
+// never fails the request when the directory is missing or unreadable.
+func (s *Service) checkpointStoreInfo(path string) any {
+	info, err := CheckpointInfo(path)
 	if err != nil {
-		return nil, err
+		return map[string]any{"path": path, "available": false}
 	}
-	s := &Service{topo: t, ledger: l, backend: b}
-	s.wire()
-	return s, nil
+	return info
 }
 
 type Request struct {
@@ -201,12 +209,16 @@ func (r *Router) handle(q Request) (any, error) {
 		if q.Path == "" {
 			return nil, errors.New("path is required")
 		}
-		s, err := Reopen(q.Path)
+		s, warning, err := ReopenWithWarning(q.Path)
 		if err != nil {
 			return nil, err
 		}
 		r.service = s
-		return map[string]any{"fingerprint": s.Topology().Fingerprint(), "generation": s.ledger.Generation}, nil
+		result := map[string]any{"fingerprint": s.Topology().Fingerprint(), "generation": s.ledger.Generation, "store": s.checkpointStoreInfo(q.Path)}
+		if warning != "" {
+			result["warning"] = warning
+		}
+		return result, nil
 	}
 	if r.service == nil {
 		return nil, errors.New("load_topology or reopen must be called first")
@@ -269,8 +281,11 @@ func (r *Router) handle(q Request) (any, error) {
 		if err := s.Checkpoint(q.Path); err != nil {
 			return nil, err
 		}
-		info, _ := os.Stat(q.Path)
-		return map[string]any{"path": q.Path, "bytes": info.Size(), "generation": s.ledger.Generation}, nil
+		info, err := CheckpointInfo(q.Path)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"path": q.Path, "current": info.Current.File, "generation": s.ledger.Generation, "store": info}, nil
 	default:
 		return nil, fmt.Errorf("unknown operation %q", q.Op)
 	}

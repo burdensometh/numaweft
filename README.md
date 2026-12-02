@@ -19,3 +19,5 @@ go test ./... -bench BenchmarkPlanner
 ```
 
 The repository does not change host NUMA policy and does not require `/proc` or `/sys` writes. It is designed for synthetic and isolated validation.
+
+Checkpoints use a dual-generation directory layout (`current.json`, `previous.json`, `manifest.json`). A generation is published only after its topology, ledger and residency all validate together as one self-contained file; if the current generation is truncated or fails validation on reopen, the node recovers from the previous generation with an explicit warning instead of refusing to start, and components from the two generations are never mixed.
